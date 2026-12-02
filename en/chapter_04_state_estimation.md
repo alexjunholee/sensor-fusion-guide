@@ -1,12 +1,14 @@
 # Chapter 4. State Estimation
 
-Chapters 2 and 3 established how individual sensors measure the physical world and how their measurements are spatially aligned and temporally synchronized. Once those calibrated streams arrive, the next challenge is fusing them into a coherent estimate of the robot's evolving state—its position, velocity, orientation, and internal sensor biases. That is the role of the **state estimation** algorithms that power odometry and multi-sensor fusion pipelines (→ Chapters 6–8).
+Sensor observation models characterize each measurement stream, and calibration removes geometric and temporal misalignments between sensors (→ Chapters 2, 3). Fusing those streams recovers hidden states such as robot position, attitude, velocity, and biases. In real environments, no sensor returns ground truth directly: an IMU captures motion at high rates but drifts under integration, whereas cameras and LiDAR provide geometric cues at lower rates or drop out depending on the scene.
 
-> State estimation traces a continuous arc from recursive Bayesian filtering—through the Kalman filter family and particle filters—to factor-graph optimization. Following the derivations in sequence reveals not just how each estimator works, but why modern robotics largely moved from single-step filtering to graph-based smoothing.
+**State estimation** probabilistically combines these incomplete, multi-rate observations with a motion model to track both the most likely state and its uncertainty. Odometry and multi-sensor fusion pipelines solve this problem through recursive Kalman or particle filtering, or through nonlinear optimization combining factor graphs with IMU preintegration.
 
 ---
 
 ## 4.1 Bayesian Filtering Framework
+
+From the Kalman filter to the particle filter, every recursive state estimator rests on the same probabilistic backbone. Current beliefs over the hidden state are represented as a probability distribution built from incomplete past clues and refined incrementally whenever new motion or measurement data arrives.
 
 ### 4.1.1 Definition of the State Estimation Problem
 
@@ -14,7 +16,10 @@ Because real sensors are noisy and motion commands never execute perfectly, a ro
 
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k})$$
 
-In this notation, $\mathbf{x}_k \in \mathbb{R}^n$ denotes the state vector at time $k$ (typically position, velocity, attitude, and sensor biases), $\mathbf{z}_k \in \mathbb{R}^m$ denotes the observation vector from sensors such as cameras, LiDAR, or IMUs, and $\mathbf{u}_k \in \mathbb{R}^l$ denotes the control input applied at step $k$.
+In this notation:
+- $\mathbf{x}_k \in \mathbb{R}^n$: state vector at time $k$ (position, velocity, attitude, biases, etc.)
+- $\mathbf{z}_k \in \mathbb{R}^m$: observation vector at time $k$ (camera, LiDAR, IMU, etc.)
+- $\mathbf{u}_k \in \mathbb{R}^l$: control input applied at step $k$
 
 To relate these quantities probabilistically, we specify two generative models that describe how the robot moves and how its sensors perceive the world:
 
@@ -32,7 +37,7 @@ $$p(\mathbf{z}_k \mid \mathbf{x}_k)$$
 
 This specifies the likelihood of receiving observation $\mathbf{z}_k$ given the current state, with measurement noise $\mathbf{v}_k$ capturing sensor noise.
 
-Taken together, the motion model predicts how the robot's belief spreads as it moves, while the observation model anchors that belief against incoming sensor readings.
+Alternating between these two models keeps the state's probability distribution, often called the **belief**, up to date. The motion model predicts how that belief spreads as the robot moves, while the observation model anchors it against incoming sensor readings.
 
 ### 4.1.2 Markov Assumptions and Recursive Estimation
 
@@ -44,7 +49,7 @@ $$p(\mathbf{x}_k \mid \mathbf{x}_{0:k-1}, \mathbf{u}_{1:k}, \mathbf{z}_{1:k-1}) 
 2. **Conditional observation independence**: Given the current state $\mathbf{x}_k$, the current observation $\mathbf{z}_k$ is conditionally independent of past states, controls, and earlier observations:
 $$p(\mathbf{z}_k \mid \mathbf{x}_{0:k}, \mathbf{u}_{1:k}, \mathbf{z}_{1:k-1}) = p(\mathbf{z}_k \mid \mathbf{x}_k)$$
 
-Together, these assumptions allow us to fold all past history into the previous posterior and update it incrementally as each new measurement arrives—a paradigm known as **recursive estimation**.
+Together, these assumptions fold all past history into the previous posterior and allow incremental updates as each new measurement arrives, a paradigm known as **recursive estimation**.
 
 ### 4.1.3 Prediction-Update Cycle
 
@@ -54,13 +59,21 @@ Under the Markov assumptions, Bayesian filtering alternates between predicting t
 
 $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k}) = \int p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k) \, p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k-1}) \, d\mathbf{x}_{k-1}}$$
 
-This integral is the **Chapman-Kolmogorov equation**. Because we do not know $\mathbf{x}_{k-1}$ with certainty, we average the transition probability $p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k)$ over every plausible previous state, weighted by the previous posterior $p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1})$. The result is our predicted prior before seeing $\mathbf{z}_k$.
+This integral is the **Chapman-Kolmogorov equation**. Because $\mathbf{x}_{k-1}$ is uncertain, it weights the transition probability across every plausible prior state:
+- $p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1})$: posterior from step $k-1$ (the previous belief)
+- $p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k)$: state transition probability (motion model)
+- Integral result: predicted prior distribution at step $k$ before seeing $\mathbf{z}_k$
 
 **Update Step**: When a new observation $\mathbf{z}_k$ arrives, we incorporate it via Bayes' rule:
 
 $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k}) = \frac{p(\mathbf{z}_k \mid \mathbf{x}_k) \, p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k})}{p(\mathbf{z}_k \mid \mathbf{z}_{1:k-1})}}$$
 
-Here the numerator multiplies the observation likelihood $p(\mathbf{z}_k \mid \mathbf{x}_k)$ by the predicted prior $p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1})$, while the denominator $p(\mathbf{z}_k \mid \mathbf{z}_{1:k-1}) = \int p(\mathbf{z}_k \mid \mathbf{x}_k) p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}) d\mathbf{x}_k$ acts as the normalizing evidence constant. Intuitively, each update scores candidate states by how well they explain the new sensor measurement and shifts probability mass toward the most consistent hypotheses.
+Each term on the right-hand side plays a specific role:
+- Numerator $p(\mathbf{z}_k \mid \mathbf{x}_k)$: observation likelihood from the measurement model
+- Numerator $p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1})$: predicted prior from the prediction step
+- Denominator $p(\mathbf{z}_k \mid \mathbf{z}_{1:k-1}) = \int p(\mathbf{z}_k \mid \mathbf{x}_k) p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}) d\mathbf{x}_k$: normalizing evidence constant so the posterior integrates to 1
+
+Intuitively, prediction expands candidate states to reflect motion uncertainty. The update then concentrates probability mass on states consistent with the new sensor reading.
 
 ### 4.1.4 Why Closed-Form Solutions Fail
 
@@ -80,15 +93,17 @@ Practical filters therefore differ primarily in how they approximate this intrac
 | Sample-based | Particle Filter | $\{(\mathbf{x}^{(i)}, w^{(i)})\}_{i=1}^N$ | Strongly nonlinear, multimodal |
 | Iterated linearization | IEKF | $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$ | Strongly nonlinear |
 
-We begin with the one setting where no approximation is needed—the linear-Gaussian Kalman filter—and then examine how each extension relaxes those assumptions.
+Among these approximation strategies, the Kalman filter yields an exact closed-form solution under linear-Gaussian assumptions, while its variants extend the framework to nonlinear dynamics and 3D rotations.
 
 ---
 
 ## 4.2 Kalman Filter Family
 
+When the state space is continuous and the belief can be approximated by a single Gaussian $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$, a Bayesian filter reduces from intractable integration to matrix updates for the mean vector and covariance matrix. Building on the linear Kalman filter, the EKF, ESKF, UKF, and IEKF were developed to handle nonlinearity and 3D rotations.
+
 ### 4.2.1 Kalman Filter: Derivation and Optimality
 
-When both the dynamics and the measurements are linear and all uncertainties are Gaussian, the intractable Bayesian recursion collapses into closed-form linear algebra. Under these assumptions, Gaussianity is preserved across every prediction and update step, so the entire posterior can be tracked exactly through just two objects: a mean vector and a covariance matrix. That exact solution is the **Kalman Filter (KF)**, introduced by Rudolf Kalman in his 1960 paper ["A New Approach to Linear Filtering and Prediction Problems"](https://doi.org/10.1115/1.3662552) and proven in practice on Apollo-era orbit estimation.
+When both the dynamics and the measurements are linear and all uncertainties are Gaussian, the intractable Bayesian recursion collapses into closed-form linear algebra. Gaussianity is preserved across every prediction and update step, so the entire posterior can be tracked exactly through a mean vector and a covariance matrix. That exact solution is the **Kalman Filter (KF)**. Rudolf Kalman published this formulation in his 1960 paper ["A New Approach to Linear Filtering and Prediction Problems"](https://doi.org/10.1115/1.3662552). Soon after, Stanley Schmidt's team at NASA Ames applied it to Apollo spacecraft orbit estimation, establishing the KF as a core tool in practical navigation systems.
 
 #### Linear System Model
 
@@ -97,9 +112,16 @@ To see why Gaussianity closes under linear dynamics, we write the state transiti
 $$\mathbf{x}_k = \mathbf{F}_k \mathbf{x}_{k-1} + \mathbf{B}_k \mathbf{u}_k + \mathbf{w}_k, \quad \mathbf{w}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{Q}_k)$$
 $$\mathbf{z}_k = \mathbf{H}_k \mathbf{x}_k + \mathbf{v}_k, \quad \mathbf{v}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{R}_k)$$
 
-Here $\mathbf{F}_k \in \mathbb{R}^{n \times n}$ is the state transition matrix, $\mathbf{B}_k \in \mathbb{R}^{n \times l}$ is the control input matrix, and $\mathbf{H}_k \in \mathbb{R}^{m \times n}$ maps the state into measurement space. Uncertainty enters through the symmetric positive semi-definite process noise covariance $\mathbf{Q}_k \in \mathbb{R}^{n \times n}$ and the symmetric positive definite measurement noise covariance $\mathbf{R}_k \in \mathbb{R}^{m \times m}$. Because any affine transformation of a Gaussian random vector produces another Gaussian, a Gaussian initial belief stays Gaussian forever and is completely specified by its mean and covariance.
+Each matrix and vector plays a defined role:
+- $\mathbf{F}_k \in \mathbb{R}^{n \times n}$: state transition matrix
+- $\mathbf{B}_k \in \mathbb{R}^{n \times l}$: control input matrix
+- $\mathbf{H}_k \in \mathbb{R}^{m \times n}$: observation matrix mapping state to measurements
+- $\mathbf{Q}_k \in \mathbb{R}^{n \times n}$: process noise covariance (symmetric positive semi-definite)
+- $\mathbf{R}_k \in \mathbb{R}^{m \times m}$: measurement noise covariance (symmetric positive definite)
 
-#### MMSE Derivation — Why the Kalman Filter Is Optimal
+Because any affine transformation of a Gaussian random vector produces another Gaussian, a Gaussian initial belief stays Gaussian forever and is completely specified by its mean and covariance.
+
+#### MMSE Derivation: Why the Kalman Filter Is Optimal
 
 We can derive the filter directly from the Minimum Mean Square Error (MMSE) criterion, seeking the estimator that minimizes the expected squared Euclidean error given all measurements so far:
 
@@ -111,12 +133,12 @@ Assume that after incorporating measurements up to step $k-1$, the posterior is 
 
 $$p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}) = \mathcal{N}(\hat{\mathbf{x}}_{k-1|k-1}, \mathbf{P}_{k-1|k-1})$$
 
-**Step 1: Prediction — evaluate the Chapman-Kolmogorov integral**
+**Step 1: Prediction (Chapman-Kolmogorov integral)**
 
 Under the linear motion model,
 $$\mathbf{x}_k = \mathbf{F}_k \mathbf{x}_{k-1} + \mathbf{B}_k \mathbf{u}_k + \mathbf{w}_k$$
 
-the predicted state combines two independent Gaussian terms—the previous state and the process noise $\mathbf{w}_k$—so $\mathbf{x}_k$ remains Gaussian. Taking expectations gives the predicted mean:
+the predicted state combines two independent Gaussian terms (the previous state and the process noise $\mathbf{w}_k$), so $\mathbf{x}_k$ remains Gaussian. Taking expectations gives the predicted mean:
 
 $$\hat{\mathbf{x}}_{k|k-1} = \mathbb{E}[\mathbf{x}_k \mid \mathbf{z}_{1:k-1}] = \mathbf{F}_k \hat{\mathbf{x}}_{k-1|k-1} + \mathbf{B}_k \mathbf{u}_k$$
 
@@ -126,7 +148,7 @@ $$\mathbf{P}_{k|k-1} = \mathbb{E}[\tilde{\mathbf{x}}_{k|k-1} \tilde{\mathbf{x}}_
 
 Thus the Chapman-Kolmogorov integral evaluates cleanly to $p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}) = \mathcal{N}(\hat{\mathbf{x}}_{k|k-1}, \mathbf{P}_{k|k-1})$.
 
-**Step 2: Update — apply Bayes' rule**
+**Step 2: Update (Bayes' rule)**
 
 When the measurement $\mathbf{z}_k = \mathbf{H}_k \mathbf{x}_k + \mathbf{v}_k$ arrives, the predicted state and the predicted observation are jointly Gaussian:
 
@@ -140,9 +162,12 @@ Factoring out the matrix multiplier defines the **Kalman gain** $\mathbf{K}_k \i
 
 $$\boxed{\mathbf{K}_k = \mathbf{P}_{k|k-1} \mathbf{H}_k^\top \mathbf{S}_k^{-1} = \mathbf{P}_{k|k-1} \mathbf{H}_k^\top (\mathbf{H}_k \mathbf{P}_{k|k-1} \mathbf{H}_k^\top + \mathbf{R}_k)^{-1}}$$
 
-The Kalman gain acts as an optimal weighting factor balancing prior confidence against sensor precision. As measurement noise vanishes ($\mathbf{R}_k \to \mathbf{0}$), the update tracks the measurement constraint tightly in the observable subspace (noting that writing $\mathbf{H}_k^{-1}$ applies only when $\mathbf{H}_k$ is square and invertible). Conversely, when the prediction is already highly certain ($\mathbf{P}_{k|k-1} \to \mathbf{0}$), $\mathbf{K}_k \to \mathbf{0}$ and the filter relies on the prior rather than noisy observations. Whenever the linear model and noise covariances are accurate, this gain achieves the exact conditional-mean weighting.
+The Kalman gain acts as an optimal weighting factor balancing prior confidence against sensor precision:
+- $\mathbf{R}_k \to \mathbf{0}$ (highly accurate sensor): the update tracks the measurement constraint tightly in the observable subspace. In particular, when $\mathbf{H}_k$ is square and invertible, $\mathbf{K}_k \to \mathbf{H}_k^{-1}$.
+- $\mathbf{P}_{k|k-1} \to \mathbf{0}$ (high prior certainty): $\mathbf{K}_k \to \mathbf{0}$, so the filter nearly ignores new measurements and retains the prediction.
+- Whenever the linear-Gaussian model and noise covariances match the true system, this gain yields the exact conditional mean.
 
-The discrepancy driving the correction is the **innovation**—the difference between what actually arrived and what the filter expected to see:
+The discrepancy driving the correction is the **innovation**, defined as the difference between the actual observation and the predicted measurement:
 $$\tilde{\mathbf{y}}_k = \mathbf{z}_k - \mathbf{H}_k \hat{\mathbf{x}}_{k|k-1} \in \mathbb{R}^m$$
 
 Note that a zero innovation only indicates that this particular measurement residual vanishes, not that unobservable state components or modeling errors are absent. Multiplying the innovation by the Kalman gain completes the state update, and conditioning shrinks the prior covariance accordingly:
@@ -151,7 +176,7 @@ $$\boxed{\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}_k \tilde
 
 $$\boxed{\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1}}$$
 
-In numerical implementations, the covariance update is more stable in **Joseph form**: $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1} (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)^\top + \mathbf{K}_k \mathbf{R}_k \mathbf{K}_k^\top$. Unlike the simpler subtraction above, which can lose symmetry or positive semidefiniteness under floating-point roundoff, the Joseph form preserves that algebraic structure whenever $\mathbf{P}_{k|k-1}$ and $\mathbf{R}_k$ are positive semidefinite; practical code often adds explicit symmetrization or uses factorized solvers as well.
+In numerical implementations, the covariance update is more stable in **Joseph form**: $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1} (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)^\top + \mathbf{K}_k \mathbf{R}_k \mathbf{K}_k^\top$. Unlike simple subtraction, which can lose symmetry or positive semidefiniteness under floating-point roundoff, this sum of two symmetric positive semidefinite terms preserves algebraic structure whenever $\mathbf{P}_{k|k-1}$ and $\mathbf{R}_k$ are positive semidefinite. Practical code often adds periodic symmetrization or uses factorized forms such as $LDL^\top$ decomposition as well.
 
 #### KF Optimality Theorem
 
@@ -281,9 +306,11 @@ print(f"final position estimate: {x[0]:.3f}, true: {true_positions[-1]:.3f}")
 print(f"final position uncertainty (1 sigma): {np.sqrt(P[0,0]):.3f}")
 ```
 
+The linear Kalman filter handles this linear system without approximation loss, but real sensor fusion pipelines immediately confront nonlinearity in both dynamics and measurements.
+
 ### 4.2.2 Extended Kalman Filter (EKF)
 
-Unfortunately, real robotic sensors and kinematics rarely obey linear equations. Perspective camera projection maps 3D points onto 2D pixels nonlinearly, IMU integration rotates gravity and acceleration through 3D orientation, LiDAR scan matching couples pose nonlinearly with scene geometry, and GNSS coordinate conversions bend across a curved Earth. The **Extended Kalman Filter (EKF)** is the most direct way to preserve the Kalman recursion in these nonlinear regimes: keep the Gaussian parameterization, and linearize the models locally at each step.
+Real robotic sensors and kinematics rarely obey linear equations. Perspective camera projection maps 3D points onto 2D pixels nonlinearly, IMU integration rotates gravity and acceleration through 3D orientation, LiDAR scan matching couples pose nonlinearly with scene geometry, and GNSS coordinate conversions bend across a curved Earth. The **Extended Kalman Filter (EKF)** is the most direct way to preserve the Kalman recursion in these nonlinear regimes: keep the Gaussian parameterization, and linearize the models locally at each step.
 
 #### First-Order Taylor Expansion (Linearization)
 
@@ -320,7 +347,7 @@ $$\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1}
 
 This local linearization makes the EKF fast and simple, yet it introduces three structural weaknesses that motivate the variants in the rest of this section:
 
-1. **Linearization error and inconsistency**: When curvature is strong or uncertainty is wide, a tangent-plane approximation diverges from the true nonlinear transformation. Beyond degrading accuracy, this underestimates covariance and undermines filter consistency—the actual estimation error outgrows the uncertainty the filter claims.
+1. **Linearization error and inconsistency**: When curvature is strong or uncertainty is wide, a tangent-plane approximation diverges from the true nonlinear transformation. Beyond degrading accuracy, this underestimates covariance and undermines filter consistency, meaning the actual estimation error outgrows the uncertainty the filter claims.
 2. **Jacobian maintenance**: Analytical Jacobians $\mathbf{F}_k$ and $\mathbf{H}_k$ must be derived and evaluated at every step. For tightly coupled multi-sensor models, deriving these partial derivatives by hand is tedious and bug-prone.
 3. **Unimodal Gaussian constraint**: Because the posterior is forced into a single Gaussian, an EKF cannot represent multi-hypothesis beliefs when a robot faces ambiguous symmetry or global localization.
 
@@ -328,21 +355,21 @@ Even more pressing for 3D robotics is a fourth issue hidden inside the update eq
 
 ### 4.2.3 Error-State Kalman Filter (ESKF)
 
-When an IMU is part of the sensor suite, the **Error-State Kalman Filter (ESKF)** is the standard way to formulate a Kalman filter in 3D. Filter-based VIO systems such as MSCKF and OpenVINS, along with the FAST-LIO family, rely on error-state or closely related manifold-filter formulations—whereas [VINS-Mono](https://doi.org/10.1109/TRO.2018.2853729) opts for sliding-window nonlinear optimization instead.
+When an IMU is part of the sensor suite, the **Error-State Kalman Filter (ESKF)** is the standard way to formulate a Kalman filter in 3D. Filter-based VIO systems such as MSCKF and OpenVINS, along with the FAST-LIO family, adopt this error-state structure, whereas [VINS-Mono](https://doi.org/10.1109/TRO.2018.2853729) uses sliding-window nonlinear optimization instead.
 
 #### Why ESKF Instead of EKF
 
-Applying a standard EKF directly to a 3D navigation state—one that couples position, velocity, orientation, and IMU biases—runs into three structural difficulties:
+Three considerations explain why 3D navigation states that couple position, velocity, orientation, and IMU biases are formulated as an ESKF rather than a standard EKF:
 
-**Problem 1: Non-Euclidean nature of rotation**
+**1. Non-Euclidean nature of rotation**
 
 3D orientation lives on the $SO(3)$ manifold rather than in $\mathbb{R}^n$. Representing it with a unit quaternion $\mathbf{q} \in \mathbb{H}$ imposes $\|\mathbf{q}\| = 1$, while a rotation matrix $\mathbf{R} \in SO(3)$ must satisfy $\mathbf{R}^\top \mathbf{R} = \mathbf{I}$ and $\det(\mathbf{R}) = 1$. In a naive EKF update $\hat{\mathbf{x}} \leftarrow \hat{\mathbf{x}} + \mathbf{K} \tilde{\mathbf{y}}$, the "+" denotes ordinary Euclidean addition, so adding an update vector to all four quaternion entries violates the unit-norm constraint. Although a direct quaternion EKF can be engineered with consistent normalization and covariance projection, merely normalizing the quaternion after an additive update mishandles uncertainty along the constrained radial direction.
 
-**Property 2: The error state is "almost zero"**
+**2. Keeping the error state near zero**
 
-After each measurement update, the estimated error state $\delta\mathbf{x} = \mathbf{x} \boxminus \hat{\mathbf{x}}$ is injected into the nominal state and reset to zero. As long as the nominal trajectory tracks the true state closely, the error stays within a small tangent-space neighborhood where first-order linearization holds well. Resetting alone does not guarantee small linearization errors—good initialization, observability, and accurate modeling remain essential—but separating the large trajectory from small perturbations keeps the filter's linearization well-behaved.
+After each measurement update, the estimated error state $\delta\mathbf{x} = \mathbf{x} \boxminus \hat{\mathbf{x}}$ is injected into the nominal state and reset to zero. As long as the nominal trajectory tracks the true state closely, the error stays within a small tangent-space neighborhood where first-order linearization holds well. Resetting alone does not guarantee small linearization errors, since good initialization, observability, and accurate modeling remain essential. Even so, separating the large trajectory from small perturbations keeps the filter well-behaved.
 
-**Problem 3: Different dynamics of the nominal and error states**
+**3. Different dynamics of the nominal and error states**
 
 Large, rapid motion is integrated cleanly inside the nominal state, while small deviations around that trajectory evolve inside the error state. That separation maps directly onto multi-rate sensor fusion: high-rate IMU readings drive nominal propagation, and lower-rate exteroceptive measurements correct the accumulated error.
 
@@ -363,7 +390,7 @@ $$\mathbf{R}_{\text{true}} = \hat{\mathbf{R}} \cdot \text{Exp}(\delta\boldsymbol
 
 In unit-quaternion form, the same small-angle perturbation writes as:
 
-$$\mathbf{q}_{\text{true}} = \hat{\mathbf{q}} \otimes \begin{bmatrix} 1 \\ \frac{1}{2}\delta\boldsymbol{\theta} \end{bmatrix} \approx \hat{\mathbf{q}} \otimes \delta\mathbf{q}$$
+$$\mathbf{q}_{\text{true}} = \hat{\mathbf{q}} \otimes \delta\mathbf{q} \approx \hat{\mathbf{q}} \otimes \begin{bmatrix} 1 \\ \frac{1}{2}\delta\boldsymbol{\theta} \end{bmatrix}$$
 
 where $\delta\boldsymbol{\theta} \in \mathbb{R}^3$ is the angle-axis error vector.
 
@@ -375,7 +402,7 @@ $$\hat{\mathbf{x}} = \begin{bmatrix} {}^W\hat{\mathbf{p}} \\ {}^W\hat{\mathbf{v}
 The corresponding **error state**, by contrast, is 15-dimensional because it uses a minimal 3-DoF tangent-space parameterization for orientation:
 $$\delta\mathbf{x} = \begin{bmatrix} \delta\mathbf{p} \\ \delta\mathbf{v} \\ \delta\boldsymbol{\theta} \\ \delta\mathbf{b}_a \\ \delta\mathbf{b}_g \end{bmatrix} \in \mathbb{R}^{15}$$
 
-Representing orientation errors with $\delta\boldsymbol{\theta} \in \mathbb{R}^3$ rather than four quaternion components matches the three true degrees of freedom of $SO(3)$ and avoids redundant singular directions in the covariance matrix. (A direct quaternion EKF can retain four components, provided it applies consistent normalization and covariance projection.)
+Representing orientation errors with $\delta\boldsymbol{\theta} \in \mathbb{R}^3$ rather than four quaternion components matches the three true degrees of freedom of $SO(3)$ and avoids redundant singular directions in the covariance matrix.
 
 #### ESKF Algorithm
 
@@ -391,11 +418,11 @@ $$\hat{\mathbf{p}}_{k+1} = \hat{\mathbf{p}}_k + \hat{\mathbf{v}}_k \Delta t + \f
 $$\hat{\mathbf{b}}_{a,k+1} = \hat{\mathbf{b}}_{a,k}$$
 $$\hat{\mathbf{b}}_{g,k+1} = \hat{\mathbf{b}}_{g,k}$$
 
-Here $\hat{\mathbf{R}}_k = \mathbf{R}(\hat{\mathbf{q}}_k) \in SO(3)$ is the nominal body-to-world rotation matrix, and $\mathbf{g} = [0, 0, -9.81]^\top \, \text{m/s}^2$ is the gravity vector in a Z-up world frame.
+Here $\hat{\mathbf{R}}_k = \mathbf{R}(\hat{\mathbf{q}}_k) \in SO(3)$ is the nominal rotation matrix, and $\mathbf{g} = [0, 0, -9.81]^\top \, \text{m/s}^2$ is the gravity vector.
 
 **Step 2: Error-state propagation (prediction)**
 
-To propagate uncertainty, we derive the continuous-time error dynamics by substituting the IMU measurement models $\tilde{\boldsymbol{\omega}} = \boldsymbol{\omega} + \mathbf{b}_g + \mathbf{n}_g$ and $\tilde{\mathbf{a}} = \mathbf{R}^\top(\mathbf{a}_W - \mathbf{g}) + \mathbf{b}_a + \mathbf{n}_a$ into the true kinematics and subtracting the nominal equations:
+To propagate uncertainty, we derive the continuous-time error dynamics. Substituting the IMU measurement models $\tilde{\boldsymbol{\omega}} = \boldsymbol{\omega} + \mathbf{b}_g + \mathbf{n}_g$ and $\tilde{\mathbf{a}} = \mathbf{R}^\top(\mathbf{a}_W - \mathbf{g}) + \mathbf{b}_a + \mathbf{n}_a$ into the true kinematics, subtracting the nominal equations, and dropping second-order and higher small terms yields:
 
 $$\delta\dot{\boldsymbol{\theta}} = -[\tilde{\boldsymbol{\omega}} - \hat{\mathbf{b}}_g]_\times \delta\boldsymbol{\theta} - \delta\mathbf{b}_g - \mathbf{n}_g$$
 $$\delta\dot{\mathbf{v}} = -\hat{\mathbf{R}}[\tilde{\mathbf{a}} - \hat{\mathbf{b}}_a]_\times \delta\boldsymbol{\theta} - \hat{\mathbf{R}} \delta\mathbf{b}_a - \hat{\mathbf{R}} \mathbf{n}_a$$
@@ -419,7 +446,7 @@ $$\mathbf{F}_c = \begin{bmatrix}
 \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3
 \end{bmatrix} \in \mathbb{R}^{15 \times 15}$$
 
-Applying a first-order discretization $\mathbf{F}_d \approx \mathbf{I} + \mathbf{F}_c \Delta t$ then propagates the error covariance across the IMU interval:
+Applying a first-order discretization $\mathbf{F}_d \approx \mathbf{I} + \mathbf{F}_c \Delta t$ propagates the error covariance across the IMU interval. Because the error mean is reset to zero after every update, it remains zero without explicit propagation:
 
 $$\mathbf{P}_{k+1|k} = \mathbf{F}_d \mathbf{P}_{k|k} \mathbf{F}_d^\top + \mathbf{G}_d \mathbf{Q}_d \mathbf{G}_d^\top$$
 
@@ -442,7 +469,7 @@ $$\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}\mathbf{H})\mathbf{P}_{k|k-1}$$
 
 **Step 4: Injection of the error state and reset**
 
-Finally, we fold the estimated correction $\delta\hat{\mathbf{x}}$ back into the nominal state—additively for Euclidean states and multiplicatively on $SO(3)$ for the quaternion:
+Finally, we fold the estimated correction $\delta\hat{\mathbf{x}}$ back into the nominal state, using vector addition for Euclidean states and $SO(3)$ multiplication for the quaternion:
 
 $$\hat{\mathbf{p}} \leftarrow \hat{\mathbf{p}} + \delta\hat{\mathbf{p}}$$
 $$\hat{\mathbf{v}} \leftarrow \hat{\mathbf{v}} + \delta\hat{\mathbf{v}}$$
@@ -456,9 +483,11 @@ $$\mathbf{P} \leftarrow \mathbf{G} \mathbf{P} \mathbf{G}^\top$$
 
 where $\mathbf{G} = \frac{\partial (\delta\mathbf{x} \boxminus \delta\hat{\mathbf{x}})}{\partial \delta\mathbf{x}}\big|_{\delta\hat{\mathbf{x}}}$. When the rotational correction $\delta\hat{\boldsymbol{\theta}}$ is small, implementations often approximate $\mathbf{G} \approx \mathbf{I}$.
 
+Both the EKF and ESKF handle nonlinearity through first-order Jacobians. When observation models are too complex to differentiate cleanly or higher curvature accuracy is needed, the UKF offers an alternative that pushes representative samples directly through the nonlinear functions.
+
 ### 4.2.4 Unscented Kalman Filter (UKF)
 
-Both the EKF and ESKF work by linearizing the system equations and propagating a Gaussian through the resulting tangent approximation. The **Unscented Kalman Filter (UKF)** reverses that philosophy: rather than approximating a nonlinear function with a Taylor series, it is often easier and more accurate to approximate the probability distribution itself. The UKF leaves $f$ and $h$ untouched and captures the mean and covariance using a small, deterministic ensemble of **sigma points**.
+Both the EKF and ESKF linearize the system equations and propagate a Gaussian through the resulting tangent approximation. The **Unscented Kalman Filter (UKF)** leaves $f$ and $h$ untouched and instead captures the mean and covariance with a small, deterministic ensemble of **sigma points**. Julier and Uhlmann proposed this technique on the insight that approximating the mean and covariance of a probability distribution is much easier than approximating an arbitrary nonlinear function.
 
 #### Unscented Transform
 
@@ -468,7 +497,7 @@ $$\boldsymbol{\chi}_0 = \hat{\mathbf{x}}, \quad w_0 = \frac{\lambda}{n + \lambda
 $$\boldsymbol{\chi}_i = \hat{\mathbf{x}} + \left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i, \quad w_i = \frac{1}{2(n+\lambda)}, \quad i = 1, \ldots, n$$
 $$\boldsymbol{\chi}_{n+i} = \hat{\mathbf{x}} - \left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i, \quad w_{n+i} = \frac{1}{2(n+\lambda)}, \quad i = 1, \ldots, n$$
 
-Here $\lambda = \alpha^2(n + \kappa) - n$ sets the spread of the points ($\alpha$ controls dispersion around the mean, while $\kappa$ is a secondary scaling parameter typically chosen as $0$ or $3-n$), and $\left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i$ denotes the $i$-th column of the Cholesky factor of $(n+\lambda)\mathbf{P}$.
+Here $\lambda = \alpha^2(n + \kappa) - n$ sets the spread of the points: $\alpha$ controls dispersion around the mean, while $\kappa$ is a secondary scaling parameter typically chosen as $0$ or $3-n$. The term $\left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i$ denotes the $i$-th column of the Cholesky factor of $(n+\lambda)\mathbf{P}$.
 
 Each sigma point is then pushed directly through the true nonlinear mapping:
 
@@ -479,7 +508,7 @@ Recombining the transformed points via weighted sample statistics yields the pro
 $$\hat{\mathbf{y}} = \sum_{i=0}^{2n} w_i^{(m)} \boldsymbol{\gamma}_i$$
 $$\mathbf{P}_y = \sum_{i=0}^{2n} w_i^{(c)} (\boldsymbol{\gamma}_i - \hat{\mathbf{y}})(\boldsymbol{\gamma}_i - \hat{\mathbf{y}})^\top$$
 
-Here $w_i^{(m)}$ and $w_i^{(c)}$ denote the mean and covariance weights; only the center weight differs, with $w_0^{(c)} = w_0^{(m)} + (1 - \alpha^2 + \beta)$ (where $\beta = 2$ is optimal for Gaussian priors) and all remaining weights matching $w_i$.
+Here $w_i^{(m)}$ and $w_i^{(c)}$ denote the mean and covariance weights. Only the center weight differs, taking $w_0^{(c)} = w_0^{(m)} + (1 - \alpha^2 + \beta)$ with $\beta = 2$ optimal for Gaussian priors, while all remaining weights match $w_i$.
 
 #### UKF Algorithm
 
@@ -498,19 +527,18 @@ Embedded inside the Bayesian recursion, the Unscented Transform replaces Jacobia
 4. Compute the innovation covariance: $\mathbf{P}_{zz} = \sum w_i^{(c)} (\boldsymbol{\zeta}_k^{(i)} - \hat{\mathbf{z}}_k)(\cdots)^\top + \mathbf{R}_k$.
 5. Compute the state–observation cross-covariance: $\mathbf{P}_{xz} = \sum w_i^{(c)} (\boldsymbol{\chi}_{k|k-1}^{(i)} - \hat{\mathbf{x}}_{k|k-1})(\boldsymbol{\zeta}_k^{(i)} - \hat{\mathbf{z}}_k)^\top$.
 6. Form the Kalman gain: $\mathbf{K}_k = \mathbf{P}_{xz} \mathbf{P}_{zz}^{-1}$.
-7. Update the state mean: $\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}_k (\mathbf{z}_k - \hat{\mathbf{z}}_k)$.
-8. Update the state covariance: $\mathbf{P}_{k|k} = \mathbf{P}_{k|k-1} - \mathbf{K}_k \mathbf{P}_{zz} \mathbf{K}_k^\top$.
+7. Update the state and covariance: $\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}_k (\mathbf{z}_k - \hat{\mathbf{z}}_k)$, $\mathbf{P}_{k|k} = \mathbf{P}_{k|k-1} - \mathbf{K}_k \mathbf{P}_{zz} \mathbf{K}_k^\top$.
 
 #### Pros and Cons of the UKF
 
 **Pros**:
 - **Jacobian-free implementation**: Skipping analytical derivatives is a major practical advantage for intricate observation models such as camera projection with nonlinear lens distortion, making the filter cleaner to code and maintain.
-- **Higher-order moment capture**: Because deterministic sigma points sample the spread of the distribution directly through $f$ and $h$, they capture nonlinear curvature in the transformed mean and covariance better than a single tangent plane (though the formal order of accuracy depends on the distribution, nonlinearity, and sigma-point tuning).
+- **Higher-order moment capture**: Because deterministic sigma points sample the distribution's spread directly through $f$ and $h$, they capture nonlinear curvature in the transformed mean and covariance better than a single tangent plane. Still, the formal order of accuracy depends on the distribution, nonlinearity, and sigma-point tuning.
 
 **Cons**:
-- **Scaling with state dimension**: Every one of the $2n+1$ sigma points must be evaluated through the nonlinear models, so compute grows linearly with $n$—expensive when the state grows to include many landmarks or calibration parameters.
+- **Scaling with state dimension**: Every one of the $2n+1$ sigma points must be evaluated through the nonlinear models, so compute grows linearly with $n$, which becomes expensive when the state includes many landmarks or calibration parameters.
 - **Awkward manifold handling**: Extending sigma-point generation and weighted averaging to Lie groups such as $SO(3)$ requires replacing Euclidean differences and sums with manifold retractions and intrinsic means, which is neither trivial nor cheap.
-- **Less common in IMU fusion**: In IMU-centric estimation, ESKF formulations are far more widespread because they handle local manifold errors cleanly without propagating $2n+1$ trajectories at IMU rate; which filter achieves lower error in a given system still depends on the model, initial error, and tuning.
+- **Less common in IMU fusion**: In IMU-centric estimation, ESKF formulations are far more widespread because they handle local manifold errors cleanly without propagating $2n+1$ trajectories at IMU rate. Which filter achieves lower error in a given system still depends on the model, initial error, and tuning.
 
 ### 4.2.5 Iterated Extended Kalman Filter (IEKF)
 
@@ -532,23 +560,31 @@ $$\hat{\mathbf{x}}^{(j+1)} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}^{(j)} \left[\
 
 Notice the extra term $-\mathbf{H}^{(j)}(\hat{\mathbf{x}}_{k|k-1} - \hat{\mathbf{x}}^{(j)})$: it keeps the prior anchor centered at $\hat{\mathbf{x}}_{k|k-1}$ while linearizing the measurement at $\hat{\mathbf{x}}^{(j)}$. Once the iterates converge, we set $\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}^{(j+1)}$ and compute the posterior covariance $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}^{(j)} \mathbf{H}^{(j)}) \mathbf{P}_{k|k-1}$.
 
-Mathematically, this loop is equivalent to solving a single-step **Gauss-Newton optimization** problem balancing the prior against the measurement likelihood—a deep structural link to the factor-graph optimizers we examine in Section 4.5. In practice, FAST-LIO2 builds directly on this insight by running a manifold IEKF that relinearizes thousands of LiDAR point-to-plane residuals across iterations during each scan update; doing so accounts for residual nonlinearity beyond a single linearization, with the actual accuracy gain and iteration count depending on initial error, scene geometry, and the stopping criterion.
+Mathematically, this loop is equivalent to solving a single-step **Gauss-Newton optimization** problem balancing the prior against the measurement likelihood (Bell & Cathey, 1993), a structural link to the factor-graph optimizers in Section 4.5. In practice, FAST-LIO2 builds on this insight by running a manifold IEKF that relinearizes thousands of LiDAR point-to-plane residuals across iterations during each scan update. Doing so accounts for residual nonlinearity beyond a single linearization, with the actual accuracy gain and iteration count depending on initial error, scene geometry, and the stopping criterion.
 
-Yet every filter in the Kalman family shares one fundamental boundary: each represents the posterior as a single unimodal Gaussian. When a robot faces global localization ambiguity or severe non-Gaussianity where multiple distinct hypotheses must survive simultaneously, Gaussian filtering breaks down and we turn to sample-based particle methods.
+The KF, EKF, ESKF, UKF, and IEKF all summarize the posterior as a single Gaussian $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$. When multiple pose hypotheses coexist in a multimodal belief or severe nonlinearity breaks a unimodal approximation, the particle filter represents the distribution directly with a set of weighted samples.
 
 ---
 
 ## 4.3 Particle Filter
 
+The Kalman filter family runs quickly under the assumption of a single-peaked Gaussian posterior. Yet problems such as global localization in a symmetric corridor or strongly nonlinear dynamics break that assumption and demand a nonparametric approach. A particle filter drops parametric shape assumptions and represents the probability distribution directly as a collection of weighted particles.
+
 ### 4.3.1 Overview of Sequential Monte Carlo (SMC)
 
-The **particle filter (PF)**—known more generally as the **Sequential Monte Carlo (SMC)** method—discards the Gaussian assumption altogether. Rather than summarizing the posterior with a single mean and covariance, it represents the distribution empirically as a cloud of weighted hypotheses called **particles**. Because no parametric shape is imposed, a particle cloud can track skewed, non-Gaussian beliefs as well as multimodal posteriors with several competing peaks.
+The **particle filter (PF)**, known more generally as the **Sequential Monte Carlo (SMC)** method, discards the Gaussian assumption altogether. Rather than summarizing the posterior with a single mean and covariance, it represents the distribution empirically as a cloud of weighted hypotheses called **particles**. Because no parametric shape is imposed, a particle cloud can track skewed, non-Gaussian beliefs as well as multimodal posteriors with several competing peaks.
 
 Mathematically, the posterior at time $k$ is approximated by a weighted sum of Dirac delta functions:
 
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k}) \approx \sum_{i=1}^{N} w_k^{(i)} \delta(\mathbf{x}_k - \mathbf{x}_k^{(i)})$$
 
-where $N$ is the particle count, $\mathbf{x}_k^{(i)}$ is the state hypothesis of the $i$-th particle, $w_k^{(i)}$ is its normalized importance weight ($\sum_{i=1}^N w_k^{(i)} = 1$), and $\delta(\cdot)$ denotes the Dirac delta distribution. In the asymptotic limit $N \to \infty$, this empirical measure converges to the true posterior; in practice, $N$ is chosen to balance approximation fidelity against real-time compute, taking into account both the complexity of the posterior and the dimension of the state space.
+In this expression:
+- $N$: total number of particles
+- $\mathbf{x}_k^{(i)}$: state hypothesis of the $i$-th particle
+- $w_k^{(i)}$: normalized importance weight of the $i$-th particle ($\sum_{i=1}^N w_k^{(i)} = 1$)
+- $\delta(\cdot)$: Dirac delta distribution
+
+In the asymptotic limit $N \to \infty$, this empirical measure converges to the true posterior. In practice, $N$ is chosen to balance approximation fidelity against real-time compute, given both the complexity of the posterior and the dimension of the state space.
 
 ### 4.3.2 Importance Sampling
 
@@ -562,11 +598,11 @@ Dividing by the factorized proposal distribution yields the recursive importance
 
 $$w_k^{(i)} \propto w_{k-1}^{(i)} \cdot \frac{p(\mathbf{z}_k \mid \mathbf{x}_k^{(i)}) \, p(\mathbf{x}_k^{(i)} \mid \mathbf{x}_{k-1}^{(i)})}{q(\mathbf{x}_k^{(i)} \mid \mathbf{x}_{k-1}^{(i)}, \mathbf{z}_k)}$$
 
-The simplest and most widely taught choice—known as the **bootstrap filter**—uses the motion transition prior itself as the proposal, setting $q(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{z}_k) = p(\mathbf{x}_k \mid \mathbf{x}_{k-1})$. The transition terms cancel, leaving an intuitive update rule:
+The simplest and most widely taught choice, known as the **bootstrap filter**, uses the motion transition prior itself as the proposal, setting $q(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{z}_k) = p(\mathbf{x}_k \mid \mathbf{x}_{k-1})$. The transition terms cancel, leaving an intuitive update rule:
 
 $$w_k^{(i)} \propto w_{k-1}^{(i)} \cdot p(\mathbf{z}_k \mid \mathbf{x}_k^{(i)})$$
 
-Each particle simply moves according to the motion model and then scales its previous weight by the likelihood of the new sensor observation at its predicted pose: particles that explain $\mathbf{z}_k$ well gain weight, while inconsistent hypotheses fade. In theory, the minimum-variance proposal is $q^*(\mathbf{x}_k \mid \mathbf{x}_{k-1}^{(i)}, \mathbf{z}_k) = p(\mathbf{x}_k \mid \mathbf{x}_{k-1}^{(i)}, \mathbf{z}_k)$, which already incorporates the latest measurement, though in most nonlinear systems it cannot be evaluated or sampled directly.
+Each particle moves according to the motion model and scales its previous weight by the likelihood of the new observation at its predicted pose. Particles that explain $\mathbf{z}_k$ well gain weight, while inconsistent hypotheses fade. In theory, the minimum-variance proposal is $q^*(\mathbf{x}_k \mid \mathbf{x}_{k-1}^{(i)}, \mathbf{z}_k) = p(\mathbf{x}_k \mid \mathbf{x}_{k-1}^{(i)}, \mathbf{z}_k)$, which already incorporates the latest measurement, though in most nonlinear systems it cannot be evaluated or sampled directly.
 
 ### 4.3.3 Resampling
 
@@ -574,11 +610,11 @@ Repeating importance updates over many time steps introduces **weight degeneracy
 
 $$N_{\text{eff}} = \frac{1}{\sum_{i=1}^N (w_k^{(i)})^2}$$
 
-When all weights are uniform, $N_{\text{eff}} = N$; when a single particle dominates, $N_{\text{eff}} \to 1$. Whenever $N_{\text{eff}}$ drops below a chosen threshold $N_{\text{threshold}}$ (commonly $N/2$), the filter triggers **resampling**—duplicating high-weight particles, pruning negligible ones, and resetting all weights to $1/N$.
+When all weights are uniform, $N_{\text{eff}} = N$; when a single particle dominates, $N_{\text{eff}} \to 1$. Whenever $N_{\text{eff}}$ drops below a chosen threshold $N_{\text{threshold}}$ (commonly $N/2$), the filter triggers **resampling**, duplicating high-weight particles, pruning negligible ones, and resetting all weights to $1/N$.
 
 Three resampling schemes are standard in practice:
 - **Multinomial resampling**: draws $N$ independent indices with replacement from the discrete distribution defined by the weights. While conceptually simple, independent draws introduce high sampling variance.
-- **Systematic resampling**: draws a single uniform offset $U_0 \sim \text{Uniform}(0, 1/N)$ and steps across the cumulative weight distribution at regular intervals $U_i = U_0 + (i-1)/N$. It runs in linear time and typically achieves lower variance than multinomial resampling, though it does not guarantee minimum variance across every possible weight configuration.
+- **Systematic resampling**: draws a single uniform offset $U_0 \sim \text{Uniform}(0, 1/N)$ and steps across the cumulative weight distribution at regular intervals $U_i = U_0 + (i-1)/N$. It runs in linear time and typically achieves lower variance than multinomial resampling, though it does not guarantee minimum variance across every possible weight configuration (Douc, Cappé & Moulines, 2005).
 - **Stratified resampling**: partitions $[0, 1)$ into $N$ equal strata like systematic resampling, but draws an independent uniform sample within each stratum rather than sharing one global offset.
 
 The Python implementation below puts these pieces together into a **Sampling Importance Resampling (SIR)** bootstrap particle filter using systematic resampling whenever $N_{\text{eff}}$ falls below $N/2$.
@@ -667,6 +703,8 @@ def bootstrap_particle_filter(f, h, Q, R, z_seq, N=1000, x0_sampler=None):
     return x_est
 ```
 
+A pure bootstrap particle filter applies to nearly any nonlinear model, yet the number of particles needed explodes as the state dimension grows. To ease that burden, the Rao-Blackwellized particle filter in the next section splits out any conditionally linear-Gaussian subspace and hands it to Kalman filters.
+
 ### 4.3.4 Rao-Blackwellized Particle Filter (RBPF)
 
 Pure particle filters struggle as state dimension grows, because covering a high-dimensional space with random samples quickly becomes prohibitive. The **Rao-Blackwellized Particle Filter (RBPF)** mitigates this by partitioning the state: sample only the low-dimensional, strongly nonlinear variables with particles, and track the remaining conditionally Gaussian variables analytically with Kalman filters.
@@ -679,24 +717,24 @@ Here $p(\mathbf{x}_1 \mid \mathbf{z}_{1:k})$ is approximated by the particle clo
 
 $$\text{Var}[\hat{\mathbf{x}}_{\text{RBPF}}] \leq \text{Var}[\hat{\mathbf{x}}_{\text{PF}}]$$
 
-**Connection to FastSLAM**: FastSLAM is the classic robotic application of an RBPF. It uses particles to represent the robot's trajectory $\mathbf{x}_1 = \mathbf{x}_{0:k}^{\text{robot}}$ and tracks the map of $M$ landmarks $\mathbf{x}_2 = \{\mathbf{m}_1, \ldots, \mathbf{m}_M\}$ with $M$ independent 2D EKFs per particle. Why does the map factor cleanly? Conditioned on a specific robot trajectory, observations of distinct landmarks become conditionally independent, eliminating the cross-correlations that force a single EKF-SLAM filter to maintain one giant dense covariance matrix. With balanced-tree map storage and known data association, FastSLAM updates a single landmark observation in $O(N \log M)$ time for $N$ particles and $M$ landmarks, compared with $O(M^2)$ for a standard EKF-SLAM update.
+**Connection to FastSLAM**: FastSLAM (Montemerlo et al., 2002) is the classic robotic application of an RBPF. It uses particles to represent the robot's trajectory $\mathbf{x}_1 = \mathbf{x}_{0:k}^{\text{robot}}$ and tracks the map of $M$ landmarks $\mathbf{x}_2 = \{\mathbf{m}_1, \ldots, \mathbf{m}_M\}$ with $M$ independent 2D EKFs per particle. This factorization holds because observations of distinct landmarks become conditionally independent once the robot trajectory is fixed, eliminating the cross-correlations that force EKF-SLAM to maintain one giant dense covariance matrix. With balanced-tree map storage and known data association, FastSLAM updates a single landmark observation in $O(N \log M)$ time for $N$ particles and $M$ landmarks, compared with $O(M^2)$ for a standard EKF-SLAM update.
 
 ### 4.3.5 Limitations of the Particle Filter and Its Current Role
 
-Even with Rao-Blackwellization, the particle filter remains constrained by the **curse of dimensionality**: in general high-dimensional state spaces, the number of particles needed to avoid sample impoverishment can grow explosively. Because visual-inertial and LiDAR-inertial odometry states couple 3D pose, linear velocity, and accelerometer/gyroscope biases—often 15 dimensions or more before adding landmarks—running a full-state particle filter in real time is rarely practical without an unusually tight proposal or structural factorization.
+Even with Rao-Blackwellization, the particle filter remains constrained by the **curse of dimensionality**: in general high-dimensional state spaces, the particle count needed to avoid sample impoverishment can grow explosively. Visual-inertial and LiDAR-inertial odometry states couple 3D pose, linear velocity, and accelerometer/gyroscope biases, reaching 15 dimensions or more even before adding landmarks. Without an unusually tight proposal or structural factorization, running a full-state particle filter in real time is rarely practical.
 
 Consequently, modern robotics deploys particle filters selectively where their nonparametric flexibility shines:
 - **2D RBPF SLAM**: Occupancy-grid mapping pipelines such as GMapping track only the 3-DoF planar pose with particles while attaching a 2D grid map to each particle.
-- **Global localization (Monte Carlo Localization, MCL)**: When a robot boots up inside a known map without an initial pose estimate—or must recover from sudden relocation in the kidnapped-robot problem (paired with recovery heuristics such as injecting fresh particles)—a particle cloud handles multimodal ambiguity naturally.
+- **Global localization (Monte Carlo Localization, MCL)**: A particle cloud handles multimodal ambiguity naturally when a robot boots up inside a known map without an initial pose estimate. Paired with recovery heuristics such as injecting fresh particles, it also recovers from sudden relocation in the kidnapped-robot problem.
 - **Low-dimensional nonlinear tracking**: Specialized tasks with small state vectors and severe non-Gaussianity or multimodality.
 
-High-dimensional 3D navigation, by contrast, is dominated by the Kalman filter family (especially the ESKF) and factor-graph optimization.
-
-Yet every sequential filter—whether Kalman-based or particle-based—shares a structural habit: as time marches forward, past states are either marginalized out immediately or frozen at the linearization points chosen when their measurements first arrived. To understand why modern SLAM largely moved beyond pure filtering, we need to contrast **filtering** with **smoothing**.
+By contrast, high-dimensional 3D navigation and trajectory reconstruction rely primarily on the Kalman filter family (especially the ESKF) or nonlinear optimization-based smoothing.
 
 ---
 
 ## 4.4 Filtering and Smoothing
+
+Both Kalman filters and particle filters are recursive estimators that keep only the current state and discard past states. Yet measurements arriving after the robot has passed a location carry information that can refine earlier estimates, explaining why modern high-precision VIO and SLAM shifted from single-step filtering toward multi-epoch smoothing and nonlinear optimization.
 
 ### 4.4.1 The Difference Between Filtering and Smoothing
 
@@ -705,10 +743,10 @@ The distinction between filtering and smoothing comes down to which measurements
 - **Filtering** estimates only the *current* state given observations received up to the present:
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k})$$
 
-- **Smoothing** estimates *past* (or all) states given the full measurement sequence—including future observations collected after time $k$:
+- **Smoothing** estimates *past* (or all) states given the full measurement sequence, including future observations collected after time $k$:
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:T}), \quad k < T$$
 
-Under a well-specified probabilistic model and identical loss function, conditioning on future measurements can reduce a smoother's expected Bayes risk, though this theoretical advantage does not guarantee lower realized error on every individual trajectory or for every approximate solver. In practice, real-time systems rely on sequential filters alongside incremental and fixed-lag smoothers, while full batch smoothers remain standard for offline mapping and post-processing.
+Under a well-specified probabilistic model and identical loss function, conditioning on future measurements can reduce a smoother's expected Bayes risk. Still, this theoretical advantage does not guarantee lower realized error on every individual trajectory or for every approximate solver. In practice, real-time systems rely on sequential filters alongside incremental and fixed-lag smoothers, while full batch smoothers remain standard for offline mapping and post-processing.
 
 ### 4.4.2 Fixed-Lag Smoother
 
@@ -716,7 +754,7 @@ Between single-step filtering and full-trajectory smoothing lies the **fixed-lag
 
 $$p(\mathbf{x}_{k-L} \mid \mathbf{z}_{1:k})$$
 
-By tolerating a bounded lag $L$, the estimator can revisit recent poses as new measurements tighten geometric constraints before older states leave the window. Sliding-window nonlinear optimizers such as VINS-Mono and ORB-SLAM3 operate in much the same spirit, jointly relinearizing keyframes inside an active window; as with any architectural choice, rigorous accuracy comparisons against filters require holding the compute budget, sensor model, and dataset fixed.
+By tolerating a bounded lag $L$, the estimator can revisit recent poses as new measurements tighten geometric constraints before older states leave the window. Sliding-window nonlinear optimizers such as VINS-Mono and ORB-SLAM3 operate in much the same spirit, jointly relinearizing keyframes inside an active window. As with any architectural choice, rigorous accuracy comparisons against filters require holding the compute budget, sensor model, and dataset fixed.
 
 ### 4.4.3 Full Smoothing (Batch Optimization)
 
@@ -728,23 +766,23 @@ Framing this inference as Maximum A Posteriori (MAP) estimation seeks the trajec
 
 $$\mathbf{x}_{0:T}^* = \arg\max_{\mathbf{x}_{0:T}} p(\mathbf{x}_{0:T} \mid \mathbf{z}_{1:T})$$
 
-When sensor noise is modeled as Gaussian, maximizing this joint posterior turns into a **Nonlinear Least Squares (NLS)** problem—the exact mathematical starting point for factor-graph optimization.
+When sensor noise is modeled as Gaussian, maximizing this joint posterior turns into a **Nonlinear Least Squares (NLS)** problem, the exact mathematical starting point for factor-graph optimization.
 
 ### 4.4.4 Why Modern SLAM Moved From Filtering To Optimization
 
-Through the early 2000s, EKF-SLAM was the dominant paradigm in mobile robotics. Over the following decade, however, the field shifted decisively toward graph-based optimization (smoothing) for four fundamental reasons:
+Through the early 2000s, EKF-SLAM was the dominant paradigm in mobile robotics. Over the following decade, however, the field gradually shifted toward graph-based optimization (smoothing) for four fundamental reasons:
 
 **1. The linearization-point problem**
 
-A standard EKF linearizes once and never looks back: the Jacobian at time $k$ is evaluated at the time-$k$ estimate and baked into the covariance forever, even after later observations reveal a much better trajectory estimate. By contrast, batch and sliding-window optimizers can repeatedly relinearize every factor along the trajectory around the latest iterate. In their influential analysis ["Visual SLAM: Why Filter?" (2012)](https://doi.org/10.1016/j.imavis.2012.02.009), Strasdat et al. showed that under an equal computational budget, tracking more visual features improves accuracy more effectively than keeping more frames—and bundle adjustment, whose cost scales linearly in the number of features, exploits that tradeoff far more efficiently than EKF-SLAM, whose dense update scales cubically.
+A standard EKF linearizes once per measurement update: the Jacobian at time $k$ is evaluated at the time-$k$ estimate and baked into the covariance forever, even after later observations reveal a much better trajectory estimate. By contrast, batch and sliding-window optimizers can repeatedly relinearize every factor along the trajectory around the latest iterate. In their influential analysis ["Visual SLAM: Why Filter?" (2012)](https://doi.org/10.1016/j.imavis.2012.02.009), Strasdat et al. showed that under an equal computational budget, tracking more visual features improves accuracy more effectively than keeping more frames. Bundle adjustment exploits that tradeoff because its cost scales linearly in the number of features, whereas EKF-SLAM's dense update scales cubically.
 
 **2. Consistency issues**
 
-Without an external absolute reference, SLAM exhibits **gauge freedoms**: shifting or rotating the global reference frame leaves all relative observations unchanged. The exact null-space dimension depends on the problem—2D SLAM, 3D SLAM, and visual-inertial odometry differ, with VIO typically having four unobservable directions (three global translations and yaw about gravity). While implementations choose a gauge by anchoring the first pose or selected degrees of freedom, an EKF that relinearizes at shifting estimates along the trajectory can inadvertently inject spurious information into these unobservable directions, causing overconfident covariances and filter inconsistency. Techniques such as First-Estimate Jacobian (FEJ) and observability-constrained filtering were specifically invented to preserve that null space more faithfully.
+Without an external absolute reference, SLAM exhibits **gauge freedoms**: shifting or rotating the global reference frame leaves all relative observations unchanged. The exact null-space dimension depends on the problem: 3 in 2D SLAM, 6 in 3D SLAM, and 4 in VIO where gravity direction is observed (three global translations and yaw about gravity). Implementations choose a gauge by anchoring the first pose or selected degrees of freedom. However, an EKF that relinearizes at shifting estimates along the trajectory can inadvertently inject spurious information into these unobservable directions, causing overconfident covariances and filter inconsistency. Techniques such as First-Estimate Jacobian (FEJ) and observability-constrained filtering were invented to preserve that null space more faithfully.
 
 **3. Scalability**
 
-In EKF-SLAM with $M$ landmarks, maintaining all pairwise state–landmark correlations produces a dense covariance matrix of size $O((n + 3M)^2)$, making each update cost $O((n+3M)^2)$—rapidly intractable as a map grows. In graph-based SLAM, by contrast, the information matrix (Hessian) is **sparse**, because variables only couple when they share a factor. Exploiting that sparsity often slashes runtime compared to a dense filter update, though actual computational cost still depends on graph topology, variable elimination ordering, and the fill-in created by loop closures.
+In EKF-SLAM with $M$ landmarks, maintaining all pairwise state–landmark correlations produces a dense covariance matrix of size $O((n + 3M)^2)$, making each update cost $O((n+3M)^2)$ and rapidly growing intractable as a map expands. In graph-based SLAM, by contrast, the information matrix (Hessian) is **sparse**, because variables only couple when they share a factor. Exploiting that sparsity often slashes runtime compared to a dense filter update, though actual computational cost still depends on graph topology, variable elimination ordering, and the fill-in created by loop closures.
 
 **4. Natural handling of loop closures**
 
@@ -759,21 +797,26 @@ In a filter, closing a loop back to a long-past pose requires retaining correlat
 | Cost | Depends on state and observation structure | Depends on graph topology, ordering, and fill-in |
 | Consistency | Requires care with linearization and observability | Relinearization alone is insufficient; gauge and marginalization still matter |
 
-That is not to say filtering has vanished. Bounded-compute filters such as [MSCKF (Mourikis & Roumeliotis, 2007)](https://ieeexplore.ieee.org/document/4209642) and OpenVINS remain workhorses on resource-constrained aerial platforms, and FAST-LIO2 achieves remarkable throughput by pairing a manifold IEKF with an incremental `ikd-tree`. Any fair accuracy comparison between filtering and optimization must therefore keep the dataset, sensor models, and compute budget matched.
+That is not to say filtering has vanished. Bounded-compute filters such as [MSCKF (Mourikis & Roumeliotis, 2007)](https://ieeexplore.ieee.org/document/4209642) and OpenVINS remain workhorses on resource-constrained aerial platforms, and FAST-LIO2 implements high-speed LiDAR-inertial odometry by pairing a manifold IEKF with an incremental `ikd-tree`. Any fair accuracy comparison between filtering and optimization must therefore keep the dataset, sensor models, and compute budget matched.
 
-To turn the smoothing formulation into practical real-time software, however, we need a clean representation that exposes factor sparsity and supports Lie-group manifolds directly. That representation is the **factor graph**.
+Implementing graph-based smoothing in real-time software requires a representation and solver that express factor sparsity and 3D rotation manifolds directly.
 
 ---
 
 ## 4.5 Factor Graph & Optimization
 
+A factor graph provides the standard framework for tying asynchronous camera, LiDAR, IMU, and GPS measurements into a single sparse nonlinear least-squares problem.
+
 ### 4.5.1 Factor Graph Representation
 
-To turn full or fixed-lag smoothing into a clean, modular solver, we encode the joint probability distribution as a **factor graph**—a bipartite graph linking *variable nodes* (unknown states to be estimated) with *factor nodes* (probabilistic constraints imposed by sensor measurements or priors). Under conditional independence across measurements, the joint posterior factors into a product of local potentials:
+To turn full or fixed-lag smoothing into a clean, modular solver, we encode the joint probability distribution as a **factor graph**. This bipartite graph links *variable nodes* representing unknown states with *factor nodes* encoding probabilistic constraints from sensor measurements or priors. Under conditional independence across measurements, the joint posterior factors into a product of local potentials:
 
 $$p(\mathbf{X} \mid \mathbf{Z}) \propto \prod_{i} f_i(\mathbf{X}_i)$$
 
-Here $\mathbf{X} = \{\mathbf{x}_0, \mathbf{x}_1, \ldots, \mathbf{x}_T, \mathbf{l}_1, \ldots, \mathbf{l}_M\}$ collects all state variables—robot poses, velocities, biases, and landmarks—$\mathbf{Z}$ denotes the full measurement set, and each factor $f_i(\mathbf{X}_i)$ expresses a local probabilistic constraint over the small subset of variables $\mathbf{X}_i$ involved in that observation.
+Here each symbol stands for:
+- $\mathbf{X} = \{\mathbf{x}_0, \mathbf{x}_1, \ldots, \mathbf{x}_T, \mathbf{l}_1, \ldots, \mathbf{l}_M\}$: set of state variables to estimate (robot poses, velocities, landmark positions, sensor biases, etc.)
+- $f_i(\mathbf{X}_i)$: the $i$-th factor (potential function), mapping its connected subset of variables $\mathbf{X}_i$ to a non-negative score indicating agreement with the measurements or prior
+- $\mathbf{Z}$: all measurements collected so far
 
 Different sensors and priors map directly onto distinct factor types:
 
@@ -787,7 +830,7 @@ Different sensors and priors map directly onto distinct factor types:
 | GPS factor | $\mathbf{x}_k$ | Absolute-position observation |
 | Loop closure factor | $\mathbf{x}_i, \mathbf{x}_j$ | Loop-closure relative pose |
 
-Because every sensor enters strictly as an independent factor node, factor graphs are inherently **modular**: fusing an additional modality requires defining a new factor type and wiring it into the relevant variables, without altering the rest of the graph.
+Because every sensor enters strictly as an independent factor node, factor graphs are inherently **modular**. Fusing an additional modality requires defining a new factor type and wiring it into the relevant variables, without altering the rest of the graph.
 
 ### 4.5.2 MAP Inference = Nonlinear Least Squares
 
@@ -806,7 +849,7 @@ Taking the negative logarithm turns that product of Gaussians into a sum of squa
 
 $$\boxed{\mathbf{X}^* = \arg\min_\mathbf{X} \sum_i \|\mathbf{r}_i(\mathbf{X}_i)\|^2_{\boldsymbol{\Sigma}_i}}$$
 
-Probabilistic MAP inference has therefore been converted into a **Nonlinear Least Squares (NLS)** optimization problem. For a comprehensive 139-page treatment of this duality and its linear-algebraic machinery, see [Dellaert & Kaess (2017), "Factor Graphs for Robot Perception"](https://doi.org/10.1561/2300000043).
+Probabilistic MAP inference has therefore been converted into a **Nonlinear Least Squares (NLS)** optimization problem. For a detailed treatment of this duality and its linear-algebraic machinery, see [Dellaert & Kaess (2017), "Factor Graphs for Robot Perception"](https://doi.org/10.1561/2300000043).
 
 ### 4.5.3 Gauss-Newton Method
 
@@ -818,7 +861,7 @@ where $\mathbf{J}_i = \frac{\partial \mathbf{r}_i}{\partial \mathbf{X}}\big|_{\m
 
 $$\sum_i \|\mathbf{r}_i + \mathbf{J}_i \Delta\mathbf{X}\|^2_{\boldsymbol{\Sigma}_i}$$
 
-Whitening each residual and Jacobian by its inverse square-root covariance—$\mathbf{r}_i' = \boldsymbol{\Sigma}_i^{-1/2} \mathbf{r}_i$ and $\mathbf{J}_i' = \boldsymbol{\Sigma}_i^{-1/2} \mathbf{J}_i$—reduces the weighted objective to an unweighted least-squares problem:
+Whitening each residual and Jacobian by its inverse square-root covariance ($\mathbf{r}_i' = \boldsymbol{\Sigma}_i^{-1/2} \mathbf{r}_i$ and $\mathbf{J}_i' = \boldsymbol{\Sigma}_i^{-1/2} \mathbf{J}_i$) reduces the weighted objective to an unweighted least-squares problem:
 
 $$\sum_i \|\mathbf{r}_i' + \mathbf{J}_i' \Delta\mathbf{X}\|^2$$
 
@@ -830,13 +873,13 @@ $$\boxed{\mathbf{H} \Delta\mathbf{X} = -\mathbf{b}}$$
 
 Here $\mathbf{H} = \mathbf{J}^\top \boldsymbol{\Sigma}^{-1} \mathbf{J} \in \mathbb{R}^{N \times N}$ is the Gauss-Newton approximate Hessian (information matrix) and $\mathbf{b} = \mathbf{J}^\top \boldsymbol{\Sigma}^{-1} \mathbf{r}$ is the gradient vector.
 
-Crucially, in SLAM factor graphs, $\mathbf{H}$ is **sparse**. Each factor's Jacobian $\mathbf{J}_i$ is nonzero only in the columns belonging to the variables $\mathbf{X}_i$ that factor touches, so an off-diagonal block $(a, b)$ in $\mathbf{H}$ is nonzero only if variables $a$ and $b$ co-occur in at least one factor. Since each observation connects only a handful of poses or landmarks, almost every block in $\mathbf{H}$ is zero.
+In SLAM factor graphs, $\mathbf{H}$ is **sparse**. Each factor's Jacobian $\mathbf{J}_i$ is nonzero only in the columns belonging to $\mathbf{X}_i$. An off-diagonal block $(a, b)$ in $\mathbf{H}$ is therefore nonzero only if variables $a$ and $b$ co-occur in at least one factor, leaving almost every block zero.
 
 Solving the normal equation yields the update $\mathbf{X}^{(k+1)} = \mathbf{X}^{(k)} \boxplus \Delta\mathbf{X}^{(k)}$, after which we relinearize and repeat until convergence:
 
 $$\mathbf{X}^{(k+1)} = \mathbf{X}^{(k)} \boxplus \Delta\mathbf{X}^{(k)}$$
 
-To solve $\mathbf{H}\Delta\mathbf{X} = -\mathbf{b}$ without destroying sparsity, solvers apply **sparse Cholesky decomposition** ($\mathbf{H} = \mathbf{L}\mathbf{L}^\top$ followed by forward and back substitution). Because the amount of nonzero fill-in inside $\mathbf{L}$ depends heavily on elimination order, solvers precede factorization with a fill-reducing variable permutation such as approximate minimum-degree ordering (COLAMD).
+To solve $\mathbf{H}\Delta\mathbf{X} = -\mathbf{b}$ without destroying sparsity, solvers apply **sparse Cholesky decomposition**, factoring $\mathbf{H} = \mathbf{L}\mathbf{L}^\top$ before running forward and back substitution. Because nonzero fill-in inside $\mathbf{L}$ depends heavily on elimination order, solvers precede factorization with a fill-reducing variable permutation such as approximate minimum-degree ordering (COLAMD).
 
 ### 4.5.4 Levenberg-Marquardt Method
 
@@ -848,7 +891,7 @@ Tuning $\lambda$ smoothly interpolates between two regimes: small $\lambda$ reco
 
 ### 4.5.5 Optimization on Manifolds
 
-Just as in the ESKF, robot poses $\mathbf{T} \in SE(3)$ do not live in a flat Euclidean vector space—they evolve on a curved Lie-group manifold where component-wise matrix addition breaks orthogonality and determinant constraints. Instead of adding updates directly to rotation matrices or quaternions, manifold optimization parameterizes local perturbations $\boldsymbol{\xi} \in \mathbb{R}^6$ in the flat **tangent space** (Lie algebra) around the current estimate $\mathbf{T}^{(k)}$ and maps them back onto $SE(3)$ through a **retraction** or the **exponential map**:
+Just as in the ESKF, robot poses $\mathbf{T} \in SE(3)$ do not live in a flat Euclidean vector space; they evolve on a curved Lie-group manifold where component-wise matrix addition breaks orthogonality and determinant constraints. Instead of adding updates directly to rotation matrices or quaternions, manifold optimization computes local perturbations $\boldsymbol{\xi} \in \mathbb{R}^6$ in the flat **tangent space** (Lie algebra) around $\mathbf{T}^{(k)}$. A **retraction** or **exponential map** then maps that step back onto $SE(3)$:
 
 $$\mathbf{T}^{(k+1)} = \mathbf{T}^{(k)} \cdot \text{Exp}(\boldsymbol{\xi})$$
 
@@ -856,7 +899,7 @@ or equivalently using a left perturbation,
 
 $$\mathbf{T}^{(k+1)} = \text{Exp}(\boldsymbol{\xi}) \cdot \mathbf{T}^{(k)}$$
 
-depending on whether the solver adopts a right- or left-increment convention. Here $\text{Exp}: \mathbb{R}^6 \to SE(3)$ maps a 6-DoF twist $\boldsymbol{\xi} = [\boldsymbol{\rho}^\top, \boldsymbol{\phi}^\top]^\top$—comprising translation $\boldsymbol{\rho} \in \mathbb{R}^3$ and angle-axis rotation $\boldsymbol{\phi} \in \mathbb{R}^3$—onto a rigid transform, while its inverse $\text{Log}: SE(3) \to \mathbb{R}^6$ maps relative transforms back to the tangent space. On $SO(3)$, the exponential map is given in closed form by **Rodrigues' formula**:
+depending on whether the solver adopts a right- or left-increment convention. Here $\text{Exp}: \mathbb{R}^6 \to SE(3)$ maps a 6-DoF twist $\boldsymbol{\xi} = [\boldsymbol{\rho}^\top, \boldsymbol{\phi}^\top]^\top$ onto a rigid transform, where $\boldsymbol{\rho} \in \mathbb{R}^3$ is translation and $\boldsymbol{\phi} \in \mathbb{R}^3$ is angle-axis rotation. Its inverse $\text{Log}: SE(3) \to \mathbb{R}^6$ maps relative transforms back to the tangent space. On $SO(3)$, the exponential map is given in closed form by **Rodrigues' formula**:
 
 $$\text{Exp}(\boldsymbol{\phi}) = \mathbf{I} + \frac{\sin\theta}{\theta}[\boldsymbol{\phi}]_\times + \frac{1 - \cos\theta}{\theta^2}[\boldsymbol{\phi}]_\times^2 \in \mathbb{R}^{3 \times 3}$$
 
@@ -878,25 +921,25 @@ Specifically, iSAM2 combines four mechanisms:
 
 GTSAM provides the reference implementation of iSAM2, which powers backends such as [LIO-SAM](https://arxiv.org/abs/2007.00258), whereas sliding-window systems like VINS-Mono use Ceres Solver to optimize a bounded local window.
 
-> **Recent trends — continuous-time factor graph**: Active research extends discrete keyframe factor graphs to **continuous-time** trajectories. For example, [Burnett et al. (2024)](https://arxiv.org/abs/2402.06174) employ a Gaussian Process motion prior to fuse asynchronous radar-inertial and LiDAR-inertial measurements inside a single continuous-time factor graph without forcing observations onto discrete keyframe timestamps.
+> **Continuous-Time Factor Graph**: Active research extends discrete keyframe factor graphs to **continuous-time** trajectories. For example, [Burnett et al. (2025)](https://arxiv.org/abs/2402.06174) employ a Gaussian Process motion prior to fuse asynchronous radar-inertial and LiDAR-inertial measurements inside a single continuous-time factor graph without forcing observations onto discrete keyframe timestamps.
 
 ### 4.5.7 GTSAM / Ceres / g2o Comparison
 
-In practice, three C++ optimization libraries underpin most modern SLAM backends, each reflecting a different trade-off between general-purpose NLS solving and incremental probabilistic inference:
+In practice, most modern SLAM backends rely on three C++ optimization libraries, each reflecting a different trade-off between general-purpose NLS solving and incremental probabilistic inference:
 
 | Aspect | GTSAM | Ceres Solver | g2o |
 |------|-------|-------------|-----|
 | Developer | Georgia Tech ([Dellaert](https://gtsam.org/)) | Google ([Ceres](http://ceres-solver.org/)) | [Kümmerle et al.](https://doi.org/10.1109/ICRA.2011.5979949) |
 | Design | Factor graph + Bayes tree | General-purpose NLS solver | Graph optimization |
-| Incremental | iSAM2 (native) | None (batch) | None (batch) |
-| Manifolds | Built-in (Rot2, Rot3, Pose2, Pose3, ...) | Local parameterization | Built-in |
+| Incremental | iSAM2 (native) | None (batch) | Provided as an example (`g2o_incremental`) |
+| Manifolds | Built-in (Rot2, Rot3, Pose2, Pose3, ...) | `Manifold` (introduced in 2.1; `LocalParameterization` removed in 2.2) | Built-in |
 | IMU preintegration | Built-in (`PreintegratedImuMeasurements`) | User-defined | User-defined |
-| Automatic differentiation | Expression-based support (numerical differentiation also available) | Auto-diff (ceres::AutoDiffCostFunction) | AutoDifferentiation support |
+| Automatic differentiation | Expression-based support (numerical differentiation also available) | Auto-diff (ceres::AutoDiffCostFunction) | Numerical differentiation by default; auto-diff also supported |
 | Language | C++ (Python bindings) | C++ | C++ |
 | Representative users | LIO-SAM | Cartographer, VINS-Mono | ORB-SLAM3 and pose graphs in many SLAM systems |
 | Learning curve | Just define factors | Define cost functions | Define vertices/edges |
 
-To illustrate how a factor-graph backend works in code, the GTSAM example below builds a simple 2D square trajectory with four noisy odometry edges, closes the loop between the final pose and the origin, and solves incrementally with `ISAM2`.
+To illustrate how a factor-graph backend works in code, the GTSAM example below builds a simple 2D square trajectory with four noisy odometry edges. It then closes the loop between the final pose and the origin and solves incrementally with `ISAM2`.
 
 ```python
 # Simple pose graph optimization example using GTSAM
@@ -949,11 +992,13 @@ for i in range(5):
     print(f"Pose {i}: x={pose_i.x():.3f}, y={pose_i.y():.3f}, theta={pose_i.theta():.3f}")
 ```
 
-In a real visual-inertial or LiDAR-inertial factor graph, however, odometry factors rarely arrive neatly at keyframe rate. An IMU streams measurements an order of magnitude faster than camera frames or LiDAR scans—raising the question of how to summarize dozens of high-rate inertial samples into a single factor without bogging down the optimizer.
+Keyframe-to-keyframe odometry factors enter a graph directly as in this example. Incorporating 200–1000 Hz IMU readings alongside camera or LiDAR keyframes is harder: creating a pose node for every IMU sample bloats the graph, whereas re-integrating between keyframes from scratch on every optimization step slows the solver. That bottleneck is solved by IMU preintegration.
 
 ---
 
 ## 4.6 IMU Preintegration
+
+Fusing an IMU with cameras or LiDAR inside a factor graph requires bridging an order-of-magnitude gap in sensor rates. IMU preintegration addresses this by bundling the inertial samples between keyframes into a single relative-motion constraint.
 
 ### 4.6.1 Why Preintegration Is Needed
 
@@ -967,9 +1012,9 @@ $$\mathbf{R}_j = \mathbf{R}_i \prod_{k=i}^{j-1} \text{Exp}((\tilde{\boldsymbol{\
 $$\mathbf{v}_j = \mathbf{v}_i + \mathbf{g} \Delta t_{ij} + \sum_{k=i}^{j-1} \mathbf{R}_k (\tilde{\mathbf{a}}_k - \mathbf{b}_a) \Delta t$$
 $$\mathbf{p}_j = \mathbf{p}_i + \sum_{k=i}^{j-1}\left[\mathbf{v}_k \Delta t + \frac{1}{2}\left(\mathbf{R}_k(\tilde{\mathbf{a}}_k - \mathbf{b}_a) + \mathbf{g}\right)\Delta t^2\right]$$
 
-Notice the computational trap hidden inside these equations: every term in the velocity and position sums depends explicitly on the intermediate orientations $\mathbf{R}_k$ and velocities $\mathbf{v}_k$, which in turn depend on the initial navigation state $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$ and biases $(\mathbf{b}_g, \mathbf{b}_a)$. Inside a nonlinear optimizer, $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$ and the biases shift at every Gauss-Newton iteration, forcing the solver to re-integrate all 7–100 IMU steps—and evaluate hundreds of exponential maps—between every pair of keyframes on every single iteration.
+Notice the computational trap hidden inside these equations. Every term in the velocity and position sums depends explicitly on the intermediate orientations $\mathbf{R}_k$ and velocities $\mathbf{v}_k$, which in turn depend on the initial navigation state $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$ and biases $(\mathbf{b}_g, \mathbf{b}_a)$. Inside a nonlinear optimizer, those states and biases shift at every Gauss-Newton iteration. Re-integrating all 7–100 IMU steps and evaluating hundreds of exponential maps between every pair of keyframes on every iteration quickly becomes prohibitive.
 
-**Preintegration's remedy**: Express the integrated motion increment in the *body frame of keyframe $i$* instead of the world frame, cleanly decoupling the integral from keyframe $i$'s global pose and velocity; then handle small updates to the biases through a first-order Jacobian correction so re-integration is rarely needed.
+**Preintegration's remedy**: Express the integrated motion increment in the *body frame of keyframe $i$* instead of the world frame, cleanly decoupling the integral from keyframe $i$'s global pose and velocity. Small updates to the biases can then be handled through a first-order Jacobian correction so re-integration is rarely needed.
 
 ### 4.6.2 On-Manifold Preintegration Derivation
 
@@ -985,7 +1030,7 @@ $$\Delta\mathbf{v}_{ij} \triangleq \mathbf{R}_i^\top (\mathbf{v}_j - \mathbf{v}_
 
 $$\Delta\mathbf{p}_{ij} \triangleq \mathbf{R}_i^\top (\mathbf{p}_j - \mathbf{p}_i - \mathbf{v}_i \Delta t_{ij} - \frac{1}{2}\mathbf{g}\Delta t_{ij}^2) = \sum_{k=i}^{j-1}\left[\Delta\mathbf{v}_{ik}\Delta t + \frac{1}{2}\Delta\mathbf{R}_{ik}(\tilde{\mathbf{a}}_k - \mathbf{b}_a^i)\Delta t^2\right] \in \mathbb{R}^3$$
 
-**The right-hand sides depend solely on the raw IMU measurements and the bias estimates at keyframe $i$, completely independent of the global navigation state $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$.** Whenever the optimizer adjusts keyframe poses or velocities, the preintegrated sums stay untouched.
+The right-hand sides depend solely on the raw IMU measurements and the bias estimates at keyframe $i$, completely independent of the global navigation state $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$. Whenever the optimizer adjusts keyframe poses or velocities, the preintegrated sums stay untouched.
 
 #### Step 2: Recursive computation (on-manifold)
 
@@ -995,7 +1040,7 @@ $$\Delta\mathbf{R}_{i,k+1} = \Delta\mathbf{R}_{ik} \cdot \text{Exp}((\tilde{\bol
 $$\Delta\mathbf{v}_{i,k+1} = \Delta\mathbf{v}_{ik} + \Delta\mathbf{R}_{ik}(\tilde{\mathbf{a}}_k - \mathbf{b}_a)\Delta t \in \mathbb{R}^3$$
 $$\Delta\mathbf{p}_{i,k+1} = \Delta\mathbf{p}_{ik} + \Delta\mathbf{v}_{ik}\Delta t + \frac{1}{2}\Delta\mathbf{R}_{ik}(\tilde{\mathbf{a}}_k - \mathbf{b}_a)\Delta t^2 \in \mathbb{R}^3$$
 
-starting from $\Delta\mathbf{R}_{ii} = \mathbf{I}_{3\times 3}$, $\Delta\mathbf{v}_{ii} = \mathbf{0}$, and $\Delta\mathbf{p}_{ii} = \mathbf{0}$. Saying the scheme is "on-manifold" means $\Delta\mathbf{R}_{ij}$ evolves directly on $SO(3)$ via Lie-group composition (implemented with rotation matrices or unit quaternions) rather than Euler angles or unnormalized matrices.
+starting from $\Delta\mathbf{R}_{ii} = \mathbf{I}_{3\times 3}$, $\Delta\mathbf{v}_{ii} = \mathbf{0}$, and $\Delta\mathbf{p}_{ii} = \mathbf{0}$. Saying the scheme is "on-manifold" means $\Delta\mathbf{R}_{ij}$ evolves directly on $SO(3)$ via Lie-group composition, using rotation matrices or unit quaternions rather than Euler angles or unnormalized matrices.
 
 #### Step 3: First-order correction for bias change
 
@@ -1018,7 +1063,7 @@ where $\text{Jr}(\boldsymbol{\phi})$ is the right Jacobian of $SO(3)$:
 
 $$\text{Jr}(\boldsymbol{\phi}) = \mathbf{I} - \frac{1 - \cos\theta}{\theta^2}[\boldsymbol{\phi}]_\times + \frac{\theta - \sin\theta}{\theta^3}[\boldsymbol{\phi}]_\times^2, \quad \theta = \|\boldsymbol{\phi}\|$$
 
-So long as $\|\delta\mathbf{b}\|$ remains small, this linear update stays accurate; if the bias shift or corrected residual crosses an implementation's validity threshold, the estimator falls back to re-integrating the stored raw IMU samples around the new bias estimate.
+So long as $\|\delta\mathbf{b}\|$ remains small, this linear update stays accurate. If the bias shift or corrected residual crosses an implementation's validity threshold, the estimator falls back to re-integrating the stored raw IMU samples around the new bias estimate.
 
 #### Step 4: Covariance propagation
 
@@ -1042,7 +1087,7 @@ Concatenating these three vectors forms a 9-dimensional residual whose squared M
 
 ### 4.6.3 Preintegration in Code
 
-The code below translates the full Forster et al. (2017) pipeline into Python: Lie-group primitives (`skew`, `exp_so3`, `log_so3`, `right_jacobian_so3`), an `IMUPreintegration` class that recursively maintains relative motion, bias Jacobians, and the $9 \times 9$ covariance, and a brief GTSAM snippet showing how `PreintegratedImuMeasurements` and `ImuFactor` wire into a factor graph.
+The code below translates the full Forster et al. (2017) pipeline into Python. It first defines the Lie-group primitives `skew`, `exp_so3`, `log_so3`, and `right_jacobian_so3`. Next, an `IMUPreintegration` class recursively maintains relative motion, bias Jacobians, and the $9 \times 9$ covariance. Finally, a short GTSAM snippet shows how `PreintegratedImuMeasurements` and `ImuFactor` wire into a factor graph.
 
 ```python
 import numpy as np
@@ -1303,15 +1348,17 @@ def create_imu_factor_gtsam():
     return imu_factor
 ```
 
-With IMU preintegration summarizing dozens of inertial readings into a compact keyframe-to-keyframe factor, our factor graph stays lean over short horizons. Over a long mission, however, inserting new keyframes forever still pushes optimization cost upward—requiring a principled way to retire old states without forgetting what they taught us.
+The update order inside `integrate` matters: because `delta_p` and `delta_v` depend on the previous step's rotation `delta_R`, position and velocity must be updated before updating `delta_R`.
 
 ---
 
 ## 4.7 Marginalization & Sliding Window
 
+Even when IMU preintegration compresses high-rate inertial data between keyframes, the number of keyframe variables in a graph grows continuously over a long trajectory. Bounding computation within real-time limits requires retiring old variables from the graph without discarding the measurement constraints they carry.
+
 ### 4.7.1 Why Marginalization Is Needed
 
-Every new keyframe in a factor-graph SLAM or VIO pipeline adds new poses, velocities, biases, and landmark factors. Left unchecked, the graph expands indefinitely until real-time optimization misses its frame budget. A **sliding window** caps compute by keeping only the latest $N$ keyframes and retiring older ones. Yet simply deleting an old keyframe—along with every factor attached to it—throws away hard-won information about scale, velocity, and landmark geometry, degrading accuracy.
+Every new keyframe in a factor-graph SLAM or VIO pipeline adds new poses, velocities, biases, and landmark factors. Left unchecked, the graph expands indefinitely until real-time optimization misses its frame budget. A **sliding window** caps compute by keeping only the latest $N$ keyframes and retiring older ones. Yet simply deleting an old keyframe, along with every factor attached to it, throws away hard-won information about scale, velocity, and landmark geometry, degrading accuracy.
 
 **Marginalization** solves this cleanly: it eliminates old variables algebraically while summarizing all constraints they carried into an equivalent **prior factor** over the remaining variables in the window.
 
@@ -1323,7 +1370,14 @@ $$\mathbf{H} \Delta\mathbf{x} = \mathbf{b}$$
 
 $$\begin{bmatrix} \mathbf{H}_{mm} & \mathbf{H}_{mr} \\ \mathbf{H}_{rm} & \mathbf{H}_{rr} \end{bmatrix} \begin{bmatrix} \Delta\mathbf{x}_m \\ \Delta\mathbf{x}_r \end{bmatrix} = \begin{bmatrix} \mathbf{b}_m \\ \mathbf{b}_r \end{bmatrix}$$
 
-Here $\mathbf{H}_{mm} \in \mathbb{R}^{n_m \times n_m}$ captures information among the variables being removed, $\mathbf{H}_{rr} \in \mathbb{R}^{n_r \times n_r}$ captures direct information among the retained variables, and $\mathbf{H}_{mr} \in \mathbb{R}^{n_m \times n_r}$ encodes their cross-couplings. Solving the top block row for $\Delta\mathbf{x}_m$ and substituting into the bottom row eliminates $\Delta\mathbf{x}_m$ cleanly:
+In this block system:
+- $\mathbf{x}_m$: variables to marginalize out
+- $\mathbf{x}_r$: variables to retain inside the window
+- $\mathbf{H}_{mm} \in \mathbb{R}^{n_m \times n_m}$: information block among the removed variables
+- $\mathbf{H}_{mr} \in \mathbb{R}^{n_m \times n_r}$: cross-information block coupling removed and retained variables
+- $\mathbf{H}_{rr} \in \mathbb{R}^{n_r \times n_r}$: information block among the retained variables
+
+Solving the top block row for $\Delta\mathbf{x}_m$ and substituting into the bottom row eliminates $\Delta\mathbf{x}_m$ cleanly:
 
 $$\underbrace{(\mathbf{H}_{rr} - \mathbf{H}_{rm} \mathbf{H}_{mm}^{-1} \mathbf{H}_{mr})}_{\mathbf{H}^*} \Delta\mathbf{x}_r = \underbrace{\mathbf{b}_r - \mathbf{H}_{rm} \mathbf{H}_{mm}^{-1} \mathbf{b}_m}_{\mathbf{b}^*}$$
 
@@ -1398,16 +1452,18 @@ H_star, b_star = marginalize(H, b, [0, 1, 2], [3, 4, 5, 6, 7, 8])
 
 print("\nnonzero pattern of H* after marginalization:")
 print((np.abs(H_star) > 1e-10).astype(int))
-print("-> fill-in may appear between x1 and x2")
+print("-> x0 connects only to x1, so no new fill-in appears")
 ```
+
+In this toy chain, `x0` connects only to `x1`, so `H*` acquires no new nonzero blocks. In real VIO, however, an outgoing pose links to many landmarks and poses at once, creating a dense prior block that ties all of them together. Beyond fill-in, that generated prior factor also introduces a subtle consistency issue.
 
 ### 4.7.3 First-Estimate Jacobian (FEJ)
 
-Marginalization carries a subtle consistency trap. Because the Schur complement prior $(\mathbf{H}^*, \mathbf{b}^*)$ is baked from linearizations evaluated at the moment $\mathbf{x}_m$ is eliminated, its linearization point for the remaining variables is **frozen** from that step onward. On subsequent iterations, however, new measurements pull the retained variables to updated estimates, creating a mismatch between the linearization point locked inside the marginalization prior and the one used by active factors in the window.
+Because the Schur complement prior $(\mathbf{H}^*, \mathbf{b}^*)$ is baked from linearizations evaluated at the moment $\mathbf{x}_m$ is eliminated, its linearization point for the remaining variables is **frozen** from that step onward. On subsequent iterations, however, new measurements pull the retained variables to updated estimates. A mismatch then opens between the linearization point locked inside the marginalization prior and the one used by active factors in the window.
 
-That mismatch can silently break **consistency**: the null spaces of the old and new Jacobians no longer align, causing the estimator to hallucinate information along genuinely unobservable gauge directions (such as global position and yaw about gravity in VIO) and report overconfident covariances.
+That mismatch can silently break **consistency**. Because the null spaces of the old and new Jacobians no longer align, the estimator hallucinates information along genuinely unobservable gauge directions, such as global position and yaw about gravity in VIO, and reports overconfident covariances.
 
-The **First-Estimate Jacobian (FEJ)** strategy closes this gap by forcing every Jacobian linked to marginalization to be evaluated at each variable's **initial estimate** $\mathbf{x}^{(0)}$—the value when that variable was first introduced—and holding that linearization point fixed even as the state estimate improves:
+The **First-Estimate Jacobian (FEJ)** strategy closes this gap by locking the linearization point for every variable tied to marginalization. Once a variable is introduced with initial estimate $\mathbf{x}^{(0)}$, every Jacobian involving it is evaluated at $\mathbf{x}^{(0)}$ rather than the moving state estimate:
 
 $$\mathbf{J}_{\text{FEJ}} = \left.\frac{\partial \mathbf{r}}{\partial \mathbf{x}}\right|_{\mathbf{x}^{(0)}}$$
 
@@ -1419,11 +1475,14 @@ Turning Schur-complement marginalization into a robust sliding-window estimator 
 
 #### Issue 1: Which keyframe to marginalize
 
-Dropping the wrong frame can starve triangulation of parallax. VINS-Mono therefore switches between two rules depending on motion: if the latest frame qualifies as a keyframe, it marginalizes the oldest keyframe so the window retains a wide spatial baseline; if the latest frame is not a keyframe, it marginalizes the immediately preceding non-keyframe instead, discarding redundant visual observations while forwarding the IMU preintegration factor onto the neighboring keyframe.
+Dropping the wrong frame can starve triangulation of parallax. VINS-Mono checks whether the second latest frame qualifies as a keyframe with sufficient parallax. If it does, it marginalizes the oldest frame; otherwise, it discards the second latest frame itself (§6.3.1), keeping keyframes spatially well distributed inside the window.
 
 #### Issue 2: Densification due to fill-in
 
-Repeatedly taking Schur complements links ever more retained variables together inside the prior factor, turning a sparse information matrix into a dense block that slows down every solve. Practical systems counter this by capping the size of the prior (limiting how many variables remain connected), ordering marginalization to minimize fill-in, or selectively dropping weak factors—accepting minor information loss for bounded runtime. (By contrast, FAST-LIO2's local-map point deletion operates on the `ikd-tree` map rather than a Hessian prior.)
+Repeatedly taking Schur complements links ever more retained variables together inside the prior factor, turning a sparse information matrix into a dense block that slows down every solve. Practical systems counter this fill-in growth in three ways:
+- Cap the size of the prior factor by limiting how many variables remain connected.
+- Choose the marginalization ordering carefully to suppress fill-in.
+- Discard weak factors rather than folding them into the Schur complement (sparsification), trading minor information loss for bounded runtime.
 
 #### Issue 3: Biases and marginalization
 
@@ -1431,22 +1490,17 @@ Because IMU biases evolve slowly across the entire trajectory, marginalizing a b
 
 #### Issue 4: Numerical stability
 
-Computing the Schur complement requires inverting $\mathbf{H}_{mm}$, which can become ill-conditioned when some eliminated variables (such as newly initialized or poorly constrained landmarks) carry near-zero information. To keep the solve well-behaved, implementations add a small diagonal regularizer $(\mathbf{H}_{mm} + \epsilon \mathbf{I})^{-1}$, prefer LDL decomposition over explicit matrix inversion, and verify after marginalization that $\mathbf{H}^*$ remains positive semi-definite—projecting onto the nearest PSD matrix if floating-point roundoff introduces tiny negative eigenvalues.
+Computing the Schur complement requires inverting $\mathbf{H}_{mm}$, which can become ill-conditioned when eliminated variables, such as newly initialized or poorly constrained landmarks, carry near-zero information. Implementations protect the solve with three safeguards:
+- Add a small diagonal regularizer and solve $(\mathbf{H}_{mm} + \epsilon \mathbf{I})^{-1}$.
+- Avoid explicit matrix inversion by using a numerically stable factorization such as $LDL^\top$ decomposition.
+- Check after marginalization that $\mathbf{H}^*$ remains positive semi-definite (PSD), clipping any tiny negative roundoff eigenvalues to zero and projecting onto the nearest PSD matrix.
 
 ---
 
 ## Summary
 
-Looking back across the chapter, the major state-estimation paradigms fit together as progressive trade-offs between expressiveness, accuracy, and compute:
+In state estimation, Bayesian filters such as the KF, EKF, ESKF, UKF, IEKF, and particle filter recursively update a probability distribution at a single time step. Factor graphs instead solve a nonlinear least-squares problem across multiple epochs. Within that framework, on-manifold preintegration compresses high-rate IMU measurements, while the Schur complement and FEJ bound the compute of a real-time sliding window.
 
-1. **Bayesian Filtering Framework**: Sequential filters alternate prediction via the Chapman-Kolmogorov integral with measurement updates via Bayes' rule, relying on Markov assumptions to keep history bounded; outside linear-Gaussian models, exact integration is intractable and requires approximation. Batch smoothing and factor graphs address related probabilistic models using a different, multi-step computational structure.
-2. **Kalman Filter family**: Gaussian filters track beliefs via mean and covariance—an exact MMSE/MAP/BLUE solution in linear-Gaussian systems. The EKF handles mild nonlinearity via first-order Taylor expansion; the ESKF moves linearization into a minimal tangent-space error state that respects $SO(3)$ manifolds cleanly for IMU fusion; the UKF propagates deterministic sigma points instead of deriving Jacobians; and the IEKF relinearizes iteratively inside the update step, bridging directly toward Gauss-Newton optimization.
-3. **Particle Filter**: Sequential Monte Carlo methods drop parametric Gaussian assumptions to capture strong nonlinearities and multimodal distributions, yet the curse of dimensionality limits full-state particle filtering in high-dimensional 3D navigation. Rao-Blackwellized formulations (such as FastSLAM) ease this scaling by analytically marginalizing conditionally Gaussian landmarks, leaving particle filters well suited to 2D occupancy-grid SLAM, global localization (MCL), and low-dimensional multimodal tasks.
-4. **Shift from Filtering to Optimization**: Modern SLAM largely moved from single-step EKF-SLAM to graph-based smoothing to gain iterative relinearization, Hessian sparsity, and seamless loop-closure constraints. Even so, bounded-compute filters such as MSCKF, OpenVINS, and FAST-LIO2 remain competitive when compute budgets and latency constraints demand them.
-5. **Factor Graphs on Manifolds**: Factor graphs express MAP inference as a modular Nonlinear Least Squares problem solved via Gauss-Newton or Levenberg-Marquardt updates in Lie-group tangent spaces, while iSAM2 exploits the Bayes tree for real-time incremental smoothing.
-6. **IMU Preintegration**: Transforming high-rate inertial integration into the starting keyframe's body frame decouples preintegrated factors from global poses during optimization, using first-order bias Jacobians for small bias adjustments and re-integrating raw samples only when shifts exceed a threshold.
-7. **Marginalization & FEJ**: Sliding-window estimators bound compute by condensing outgoing keyframes into a Schur-complement prior, while First-Estimate Jacobians keep linearization points aligned across the prior and active window to preserve unobservable gauge directions.
+Recent state estimation research also extends filtering through geometric symmetry and learning-based methods. Invariant EKFs and Equivariant Filters exploit Lie-group symmetries so error dynamics depend less on the current estimate when system conditions hold. In addition, [AI-Aided Kalman Filters (Shlezinger et al., 2025)](https://arxiv.org/abs/2410.12289) surveys learning-augmented Kalman filters that train neural networks to estimate the Kalman gain or compensate for incomplete system models. Even then, learned components still require separate verification of consistency and safety out of distribution.
 
-This estimation machinery drives the VIO, LIO, and multi-sensor fusion architectures developed later in the book (→ Chapters 6–8). Before any filter or factor graph can evaluate a measurement residual $\mathbf{z}_k - h(\mathbf{x}_k)$, however, the front-end must decide *which* observation corresponds to *which* physical point or landmark in the scene—the correspondence and data-association problem we examine next in Chapter 5.
-
-> **2024–2025 research directions**: Equivariant Filters and Invariant EKFs exploit Lie-group symmetries to tighten error dynamics, consistency, and convergence guarantees for specific system classes. Continuous-time factor graphs backed by Gaussian-process motion priors provide a natural framework for fusing asynchronous multi-sensor streams. Meanwhile, learned estimators such as [AI-Aided Kalman Filters (Shlezinger et al., 2024)](https://arxiv.org/abs/2410.12289) replace or augment gains and system models with neural components, though generalization under distribution shift and safety validation remain open challenges.
+Both Kalman filters and factor graphs operate on the premise that each incoming observation already corresponds to a known point or landmark in the map or previous frames. Finding those correspondences in raw sensor data is the problem of feature matching and data association (→ Chapter 5).

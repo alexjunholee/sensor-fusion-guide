@@ -1,14 +1,14 @@
-# Chapter 2. Sensor Modeling
+# Ch.2 — Sensor Modeling
 
-Chapter 1 showed *why* multi-sensor fusion is necessary; this chapter specifies *what* each sensor actually measures. How a sensor perceives the physical world is formalized by its mathematical observation model and error distribution—the exact ingredients a Kalman filter or factor graph uses as its measurement function $h(\mathbf{x})$ (→ Chapter 4).
+A sensor fusion algorithm does not take raw measurements at face value. Instead, given the current state estimate $\mathbf{x}$ (pose, velocity, biases, and related variables), it predicts what each sensor should report and corrects the state from the residual between predicted and observed values. The function mapping state $\mathbf{x}$ to a sensor reading is the **observation model** $h(\mathbf{x})$, which Kalman filters and factor graph optimizers take, together with its error distribution, as a core input (→ Chapter 4).
 
-> Every fusion algorithm relies on an explicit mathematical mapping from state variables to raw measurements, paired with a realistic model of measurement noise (sensor overview → robotics-practice Chapter 2).
+> Designing sensor fusion properly requires understanding the equations that link sensor measurements to physical quantities and the distributions that noise and distortions follow (sensor overview → robotics-practice Chapter 2).
 
 ---
 
 ## 2.1 Camera Observation Model
 
-A camera projects 3D scene points onto a 2D image plane. To use image features inside a state estimator, we need a forward projection model that maps 3D coordinates into pixels, a distortion model that accounts for real lens optics, and a timing model when pixel rows are exposed sequentially.
+A camera projects 3D scene points onto a 2D image plane. A single exposure discards depth along each viewing ray, but recovers dense pixel coordinates across the image plane. Visual state estimators therefore pass candidate poses and 3D landmark positions through a projection function to predict pixel locations, then reduce the error against detected feature coordinates.
 
 ### 2.1.1 Pinhole Camera Model
 
@@ -40,15 +40,15 @@ Because state estimators must propagate uncertainty and compute Gauss-Newton upd
 
 $$\frac{\partial \pi}{\partial \mathbf{P}_c} = \begin{bmatrix} \frac{f_x}{Z_c} & 0 & -\frac{f_x X_c}{Z_c^2} \\ 0 & \frac{f_y}{Z_c} & -\frac{f_y Y_c}{Z_c^2} \end{bmatrix}$$
 
-This compact $2 \times 3$ Jacobian linearizes the camera measurement update in EKF-based VIO and supplies the analytical derivatives inside nonlinear bundle adjustment.
+This compact $2 \times 3$ Jacobian linearizes the camera measurement update in EKF-based VIO and supplies the analytical derivatives inside nonlinear bundle adjustment. However, this clean pinhole equation holds only when the lens introduces no refractive distortion.
 
 ### 2.1.2 Lens Distortion Model
 
-Real glass lenses bend light nonlinearly away from the optical axis, causing systematic departures from ideal pinhole geometry. Ignoring lens distortion can inflate reprojection errors from under a pixel to tens of pixels—enough to destabilize triangulation and bias pose estimation—so accurate fusion requires modeling distortion explicitly.
+Real glass lenses bend light nonlinearly away from the optical axis, causing systematic departures from ideal pinhole geometry. Leaving lens distortion unmodeled inflates reprojection errors from a few pixels to tens of pixels, so accurate sensor fusion must include distortion explicitly in the observation model.
 
 #### Radial-Tangential Distortion (Brown-Conrady Model)
 
-The Brown-Conrady radial-tangential model is the default convention in OpenCV and standard pinhole SLAM/VIO pipelines. (For ultra-wide fields of view, fisheye or omnidirectional models below are more appropriate.)
+The Brown-Conrady radial-tangential model is the default convention in OpenCV and standard pinhole SLAM/VIO pipelines. For ultra-wide fields of view, the fisheye or omnidirectional models below are more appropriate.
 
 Starting from normalized image coordinates $\mathbf{p}_n = [x_n, y_n]^\top = [X_c/Z_c, \, Y_c/Z_c]^\top$, we define the squared radial distance from the optical axis:
 
@@ -74,7 +74,7 @@ $$\begin{bmatrix} x_d \\ y_d \end{bmatrix} = \begin{bmatrix} x_r + x_t \\ y_r + 
 
 $$\begin{bmatrix} u \\ v \end{bmatrix} = \begin{bmatrix} f_x x_d + c_x \\ f_y y_d + c_y \end{bmatrix}$$
 
-In practice, the parameter vector $[k_1, k_2, p_1, p_2, k_3]$ is calibrated alongside $\mathbf{K}$ using planar checkerboard targets as in [Zhang (2000)](https://doi.org/10.1109/34.888718) (→ Chapter 3).
+In practice, the parameter vector $[k_1, k_2, p_1, p_2, k_3]$ is calibrated alongside $\mathbf{K}$ using planar checkerboard targets via OpenCV's `calibrateCamera()`, which implements [Zhang (2000)](https://doi.org/10.1109/34.888718) (§3.1.3).
 
 #### Fisheye (Equidistant) Model
 
@@ -84,7 +84,7 @@ To avoid dividing by $Z_c$, the generic fisheye model of [Kannala & Brandt (2006
 
 $$\theta = \operatorname{atan2}\left(\sqrt{X_c^2 + Y_c^2},\; Z_c\right)$$
 
-Using the two-argument $\operatorname{atan2}$ cleanly supports rays in the rear hemisphere ($Z_c < 0$, beyond 180°), and normalizing the radial direction by $\sqrt{X_c^2+Y_c^2}$ avoids any division by $Z_c$—the exact convention followed in the Python code below.
+Using the two-argument $\operatorname{atan2}$ cleanly supports rays in the rear hemisphere ($Z_c < 0$, beyond 180°), and normalizing the radial direction by $\sqrt{X_c^2+Y_c^2}$ avoids dividing by $Z_c$, matching the Python implementation below.
 
 The distorted radius $r_d$ is modeled as an odd polynomial in $\theta$:
 
@@ -94,7 +94,7 @@ Here $r_d$ is a dimensionless normalized radius; a pure equidistant projection c
 
 $$\begin{bmatrix} u \\ v \end{bmatrix} = \begin{bmatrix} f_x \cdot r_d \cdot \frac{X_c}{\sqrt{X_c^2 + Y_c^2}} + c_x \\ f_y \cdot r_d \cdot \frac{Y_c}{\sqrt{X_c^2 + Y_c^2}} + c_y \end{bmatrix}$$
 
-Because wide-FoV fisheye cameras see more of the environment and retain visual features longer during turns, they are supported natively in VIO pipelines such as [VINS-Mono](https://arxiv.org/abs/1708.03852) and Basalt, and are commonly calibrated with OCamCalib ([Scaramuzza et al., 2006](https://rpg.ifi.uzh.ch/docs/IROS06_scaramuzza.pdf)) or Kalibr.
+Because wide-FoV fisheye cameras capture more of the scene and retain visual features longer during turns, VIO pipelines such as [VINS-Mono](https://arxiv.org/abs/1708.03852) and Basalt support them natively. For calibration, practitioners commonly use OCamCalib ([Scaramuzza et al., 2006](https://rpg.ifi.uzh.ch/docs/IROS06_scaramuzza.pdf)) or Kalibr.
 
 The two Python functions below implement both the pinhole Brown-Conrady projection and OpenCV's 4-parameter equidistant fisheye projection.
 
@@ -171,11 +171,11 @@ def project_fisheye(P_c, K, fisheye_coeffs):
     return np.array([u, v])
 ```
 
+Once a distortion-aware projection function $\pi(\cdot)$ is specified, we can define the residual between predicted and observed measurements that the estimator minimizes.
+
 ### 2.1.3 Reprojection Error
 
-Nearly every vision-based fusion backend optimizes poses and landmarks by minimizing **reprojection error**—the pixel-space discrepancy between where a 3D map point is predicted to land and where the detector actually found it.
-
-Given a 3D landmark $\mathbf{P}_w$ and a world-to-camera pose $\mathbf{T}_{cw} = [\mathbf{R}|\mathbf{t}]$, the reprojection error compares the observed feature coordinate $\mathbf{p}_{\text{obs}}$ against the predicted projection $\hat{\mathbf{p}} = \pi(\mathbf{T}_{cw} \cdot \mathbf{P}_w)$:
+Feature-based VO, VIO, and bundle adjustment use **reprojection error** as the standard camera residual. Given a 3D landmark $\mathbf{P}_w$ and a world-to-camera pose $\mathbf{T}_{cw} = [\mathbf{R}|\mathbf{t}]$, it measures the pixel discrepancy between the predicted projection $\hat{\mathbf{p}} = \pi(\mathbf{T}_{cw} \cdot \mathbf{P}_w)$ and the detected feature coordinate $\mathbf{p}_{\text{obs}}$:
 
 $$\mathbf{e}_{\text{reproj}} = \mathbf{p}_{\text{obs}} - \pi(\mathbf{T}_{cw} \cdot \mathbf{P}_w)$$
 
@@ -190,17 +190,19 @@ where:
 - $\mathbf{\Sigma}_{ij}$: measurement noise covariance (often modeled isotropically as $\sigma^2 \mathbf{I}_2$ with $\sigma \approx 1$ pixel)
 - $\rho(\cdot)$: robust loss kernel (such as Huber or Cauchy) that down-weights mismatched outliers
 
-Feature detection noise is typically modeled as zero-mean Gaussian with $\sigma = 0.5 \sim 2$ pixels, shrinking toward $\sigma \approx 0.5$ pixel when sub-pixel corner refinement is used. More recently, monocular depth foundation models such as [Depth Anything V2 (Yang et al., 2024)](https://arxiv.org/abs/2406.09414) and [Metric3D v2 (Hu et al., 2024)](https://arxiv.org/abs/2404.15506) have opened the door to augmenting classic 2D reprojection residuals with dense 3D depth priors.
+Feature detection noise is typically modeled as zero-mean Gaussian with $\sigma = 0.5\text{–}2$ pixels, shrinking toward $\sigma \approx 0.5$ pixel when sub-pixel corner refinement is used.
+
+The projection models above assume every pixel in an image is captured at the exact same instant. On real hardware, however, particularly smartphones and low-cost cameras, exposure timing shifts across rows within a single frame.
 
 ### 2.1.4 Rolling Shutter Model
 
-Most consumer CMOS cameras—including those on smartphones and low-cost webcams—use a **rolling shutter** rather than a global shutter. Instead of exposing the entire sensor array simultaneously, a rolling shutter reads out rows sequentially from top to bottom, meaning the top and bottom of a single image observe the world at slightly different instants.
+Most consumer CMOS cameras, including those on smartphones and low-cost webcams, use a **rolling shutter** rather than a global shutter. Instead of exposing the entire sensor array simultaneously, a rolling shutter reads out rows sequentially from top to bottom, meaning the top and bottom of a single image observe the world at slightly different instants.
 
 The exposure timestamp of row $k$ is shifted linearly by the row readout time $t_r$:
 
 $$t_k = t_0 + k \cdot t_r$$
 
-where $t_0$ is the timestamp of the first row. Across an image of height $H$, the start-time offset between the first and last rows is $(H-1) \cdot t_r$ (distinct from each row's integration duration), giving a total readout period of roughly $H \cdot t_r$—typically several to tens of milliseconds.
+where $t_0$ is the timestamp of the first row. Across an image of height $H$, the start-time offset between the first and last rows reaches $(H-1) \cdot t_r$, giving a total readout period of roughly $H \cdot t_r$ (several to tens of milliseconds). Each row's integration duration is set separately from this readout interval.
 
 When a rolling-shutter camera moves rapidly during readout, two closely coupled distortions corrupt the image:
 - **Geometric "jello" distortion**: vertical edges skew diagonally and dynamic objects appear to wobble.
@@ -216,7 +218,7 @@ $$\mathbf{T}(t_{v_i}) = \mathbf{T}(t_0) \cdot \text{Exp}\left(\frac{v_i}{H-1} \c
 
 Here $\text{Exp}$ and $\text{Log}$ denote the exponential and logarithmic maps on $SE(3)$. For convenience, the Python function below accepts camera-to-world transforms and decouples motion into rotational SLERP plus linear translation interpolation.
 
-Rolling-shutter compensation is available optionally in systems such as [VINS-Mono](https://arxiv.org/abs/1708.03852) (via a calibrated readout-time parameter, whereas ORB-SLAM3 assumes a global shutter), and becomes essential whenever fast maneuvers meet consumer CMOS sensors on drones or handheld devices.
+Rolling-shutter compensation is optional in practice: [VINS-Mono](https://arxiv.org/abs/1708.03852) supports a calibrated readout-time parameter, whereas ORB-SLAM3 assumes a global shutter by default. Whenever drones or handheld devices execute fast maneuvers with consumer CMOS sensors, this compensation makes a noticeable difference.
 
 ```python
 import numpy as np
@@ -259,6 +261,8 @@ def rolling_shutter_project(P_w, T_start, T_end, K, H, v_row):
     return np.array([u, v])
 ```
 
+Camera observation models thus combine projection geometry, lens distortion, and row-by-row timing offsets. Even LiDAR, which measures 3D distance directly, must account for beam-angle and range errors alongside temporal distortion caused by sensor motion during each scan.
+
 ---
 
 ## 2.2 LiDAR Observation Model
@@ -267,7 +271,7 @@ Whereas cameras infer geometry indirectly from ambient light, LiDAR is an active
 
 ### 2.2.1 Range-Bearing Model
 
-Every LiDAR return originates as a **range** and **bearing** measurement along an individual laser beam. For a 3D LiDAR, each point observation is naturally parameterized in spherical coordinates $(r, \alpha, \omega)$—range $r$, azimuth $\alpha$, and elevation $\omega$.
+Every LiDAR return originates as a **range** and **bearing** measurement along an individual laser beam. For a 3D LiDAR, each point observation is naturally parameterized in spherical coordinates $(r, \alpha, \omega)$: range $r$, azimuth $\alpha$, and elevation $\omega$.
 
 Given a true 3D point $\mathbf{P}_L = [x, y, z]^\top$ in the LiDAR frame, the noisy spherical observation follows:
 
@@ -280,18 +284,20 @@ r &= \sqrt{x^2 + y^2 + z^2} + n_r \\
 where $n_r$, $n_\alpha$, and $n_\omega$ denote the range, azimuth, and elevation measurement errors, respectively.
 
 Understanding how these noise terms scale with distance is critical when weighting LiDAR residuals inside a filter or factor graph:
-- **Range noise** ($n_r$): typically $\sigma_r \approx 1\text{–}3\,\text{cm}$ on mechanical spinning units and $\sigma_r \approx 2\text{–}5\,\text{cm}$ on solid-state units, increasing at long range due to beam spreading and weaker return energy.
-- **Angular noise** ($n_\alpha, n_\omega$): governed by encoder and mirror precision, typically $\sigma_\alpha, \sigma_\omega \approx 0.01°\text{–}0.1°$. Although tiny in angle, lever-arm geometry amplifies angular uncertainty laterally with distance—at 50 m, a $0.1°$ error shifts a point laterally by roughly $8.7\,\text{cm}$.
+- **Range noise** ($n_r$): by datasheet, a mechanical [Velodyne VLP-16](https://www.mapix.com/wp-content/uploads/2018/07/63-9229_Rev-H_Puck-_Datasheet_Web.pdf) specifies range accuracy up to $\pm 3\,\text{cm}$ (typical, across most channels in wall tests). A [Livox Avia](https://www.livoxtech.com/avia/specs) specifies $2\,\text{cm}$ ($1\sigma$) range precision at 20 m on an 80% reflectivity target. For both sensors, range noise grows at long distances as beam divergence widens and return energy drops.
+- **Angular noise** ($n_\alpha, n_\omega$): the [Livox Avia](https://www.livoxtech.com/avia/specs) datasheet specifies angular precision below $0.05°$ ($1\sigma$). Although tiny in angle, lever-arm geometry amplifies angular uncertainty laterally with distance: at 50 m, a $0.1°$ error shifts a point laterally by roughly $8.7\,\text{cm}$.
 
 Converting the spherical return back into Cartesian coordinates yields the point cloud coordinates consumed by registration algorithms:
 
 $$\mathbf{P}_L = \begin{bmatrix} r \cos\omega \cos\alpha \\ r \cos\omega \sin\alpha \\ r \sin\omega \end{bmatrix}$$
 
-**Beam divergence and mixed pixels.** A physical laser beam is not an infinitely thin ray; it diverges as a narrow cone, typically $0.1°\text{–}0.5°$ wide. At long range, the illuminated spot grows large enough that a single return averages reflections across that patch. Whenever a beam straddles the silhouette edge of an object—hitting both foreground and background—the receiver blends both echoes into a phantom point floating in mid-air between them, an artifact known as a **mixed pixel**.
+**Beam divergence and mixed pixels.** A physical laser beam is not an infinitely thin ray; it diverges as a narrow cone with distance. Datasheet beam divergence is $0.18°$ horizontal by $0.07°$ vertical for the VLP-16 ([Rev-F spec sheet](https://www.hypertech.co.il/wp-content/uploads/2015/12/63-9229_Rev-F_Puck__Spec_Sheet_Web.pdf)), and $0.03°$ horizontal by $0.28°$ vertical for the Livox Avia. As the illuminated spot widens at long range, the sensor averages reflections across that patch. Whenever a beam straddles the silhouette edge of a foreground object, hitting both foreground and background, the receiver records a phantom point floating in mid-air between them, an artifact known as a **mixed pixel**.
+
+Besides spatial errors from beam divergence, point clouds also accumulate temporal distortion whenever the sensor moves while completing a scan.
 
 ### 2.2.2 Motion Distortion
 
-Just as a rolling-shutter camera exposes pixel rows sequentially, a mechanical spinning LiDAR sweeps 360° over a finite scan period—roughly 100 ms per revolution on a Velodyne VLP-16. Whenever the robot moves or turns during that sweep, points within a "single" scan are actually observed from continuously changing poses. Correcting this warping is the **motion distortion** (or **ego-motion compensation**) problem.
+Just as a rolling-shutter camera exposes pixel rows sequentially, a mechanical spinning LiDAR sweeps 360° over a finite scan period, roughly 100 ms per revolution on a Velodyne VLP-16 at its default 10 Hz rate. Whenever the robot moves or turns during that sweep, points within a "single" scan are actually observed from continuously changing poses. Correcting this warping is the **motion distortion** (or **ego-motion compensation**) problem.
 
 To reconstruct a geometrically consistent snapshot at a common reference timestamp $t_0$, each point $\mathbf{P}_L^{(t_i)}$ captured at $t_i$ must be warped back using the sensor motion between $t_0$ and $t_i$:
 
@@ -301,8 +307,8 @@ where $\mathbf{T}(t_i)$ is the LiDAR-to-world pose at timestamp $t_i$.
 
 In practice, estimators obtain the intra-scan trajectory $\mathbf{T}(t_i)$ in one of three ways:
 
-1. **IMU-based interpolation**: propagate high-rate inertial measurements across the scan window to interpolate each point's relative pose—the standard approach in LIO pipelines such as LIO-SAM and FAST-LIO2.
-2. **Constant-velocity odometry**: extrapolate smoothly across the scan using the linear and angular velocity estimated from the preceding sweep.
+1. **IMU-based interpolation**: propagate high-rate inertial measurements across the scan window to interpolate each point's relative pose, the standard approach in LIO pipelines such as LIO-SAM and FAST-LIO2.
+2. **Extrapolation from previous frame velocity**: when no IMU is available or inertial coupling is loose, extrapolate each timestamp's pose across the scan assuming the linear and angular velocity estimated from the preceding frame remain constant.
 3. **Continuous-time trajectories**: represent the pose trajectory directly as a smooth spline (such as a B-spline) and query $\mathbf{T}(t_i)$ analytically at every point's timestamp, as in [CT-ICP (Dellenbach et al., 2022)](https://arxiv.org/abs/2109.12979).
 
 The Python snippet below demonstrates IMU-style deskewing by interpolating between the scan-start and scan-end poses with rotational SLERP and linear translation.
@@ -347,13 +353,15 @@ def undistort_scan(points, timestamps, T_start, T_end, t_start, t_end):
     return corrected
 ```
 
+Once motion-distortion correction aligns all points in a scan into a rigid snapshot at the reference time $t_{\text{start}}$, downstream point-cloud registration can formulate consistent geometric constraints. Still, the feature-extraction strategy differs substantially depending on whether the sensor's scan pattern is spinning or non-repetitive.
+
 ### 2.2.3 Impact of Spinning vs Solid-State LiDAR on Fusion
 
 How a LiDAR steers its laser beams shapes the downstream registration algorithm just as strongly as its range precision.
 
 **Mechanical spinning LiDARs** (such as Velodyne, Ouster, and Hesai) sweep a full 360° horizontal FoV, producing an ordered annular point cloud organized into concentric scan rings. Classic LOAM-family pipelines exploit this regular ring geometry directly, extracting edge and planar keypoints along each horizontal scan line to estimate 6-DoF pose.
 
-**Limited-FoV Livox LiDARs** (Mid-40/70, Avia, HAP, and related units) follow a different trade-off. Rather than forming uniform horizontal rings, they support non-repetitive scanning modes—though units like the Mid-40 still steer beams with internal rotating prisms rather than having zero moving parts, and the Avia also offers repetitive scanning. In non-repetitive mode, the laser traces rosette or Lissajous trajectories inside a narrower FoV (roughly 70.4° circular on the Mid-70), steadily filling in scene density over longer integration windows.
+**Limited-FoV Livox LiDARs** (Mid-40/70, Avia, HAP, and related units) follow a different trade-off by supporting non-repetitive scanning modes instead of uniform horizontal rings. In non-repetitive mode, the laser traces rosette or Lissajous trajectories inside a narrower FoV (roughly 70.4° circular on the Mid-70), steadily filling in scene density over longer integration windows. Units like the Mid-40 still steer beams with internal rotating prisms rather than having zero moving parts, and the Avia also offers a repetitive scan mode.
 
 The table below contrasts these two scanning paradigms and their algorithmic consequences:
 
@@ -365,13 +373,15 @@ The table below contrasts these two scanning paradigms and their algorithmic con
 | Feature extraction | Scan-line-based feasible | No scan-line structure |
 | Suitable algorithms | LOAM, LeGO-LOAM | FAST-LIO/LIO2 (point-wise processing) |
 
-Because non-repetitive scans lack fixed scan-line rings, LOAM's line-based feature extractor cannot be applied directly. Pipelines such as FAST-LIO and [FAST-LIO2](https://arxiv.org/abs/2107.06829) handle this naturally by feeding point-wise residuals across the scan into an iterated EKF; in particular, FAST-LIO2 **registers raw points directly against the map** without extracting features at all. Going a step further, Point-LIO in Chapter 7 updates the filter state sequentially point by point. Extending this direct iterated-EKF architecture across three modalities, [FAST-LIVO2 (Zheng et al., 2024)](https://arxiv.org/abs/2408.14035) fuses LiDAR, inertial, and camera measurements in a unified framework without separate feature extraction for either points or images.
+Because non-repetitive scans lack fixed scan-line rings, LOAM's line-based feature extractor cannot be applied directly. To bypass this limitation, FAST-LIO and [FAST-LIO2](https://arxiv.org/abs/2107.06829) gather point-to-plane residuals across a scan and update the state with an iterated EKF. In particular, FAST-LIO2 registers raw points straight against an ikd-Tree map without extracting features, letting it run naturally on non-repetitive LiDARs. Going further, Point-LIO updates the filter state sequentially as each point arrives (§7.3.4). [FAST-LIVO2 (Zheng et al., 2025)](https://arxiv.org/abs/2408.14035) brings cameras into the same iterated EKF framework, applying direct sequential updates to both LiDAR points and image pixels without a feature-extraction step.
+
+Cameras and LiDAR both observe external scenes, leaving gaps of tens of milliseconds between frames or scans while sensor motion introduces distortion. An IMU fills those gaps densely at 100 Hz to 1 kHz and provides the motion trajectory needed for distortion compensation.
 
 ---
 
 ## 2.3 IMU Model
 
-Whereas cameras and LiDAR observe external landmarks at 10–30 Hz, an Inertial Measurement Unit (IMU) pairs a 3-axis accelerometer and a 3-axis gyroscope to measure self-motion internally at 100 Hz to 1 kHz. Those high-rate measurements bridge the gaps between visual or LiDAR frames, deskew scans, and provide metric scale and gravity observability during initialization. Exploiting inertial data safely, however, requires modeling its bias dynamics and stochastic noise precisely.
+An Inertial Measurement Unit (IMU) pairs a 3-axis gyroscope and a 3-axis accelerometer in a single package to measure self-motion at 100 Hz to 1 kHz. Those high-rate angular velocity and acceleration readings bridge the gaps between camera or LiDAR frames and play a central role in initial attitude alignment and monocular scale estimation. Because IMU outputs are integrated into attitude, velocity, and position, however, even small unmodeled biases or noise in the raw signal will make the estimated trajectory diverge quickly.
 
 ### 2.3.1 Gyroscope Error Model
 
@@ -400,7 +410,7 @@ To calibrate these gyroscope parameters reliably for a specific sensor and opera
 
 ### 2.3.2 Accelerometer Error Model
 
-An accelerometer measures 3-axis **specific force** $\mathbf{a}$—the non-gravitational acceleration exerted on the sensor, which equals true linear acceleration minus gravity. Consequently, the raw measurement $\tilde{\mathbf{a}}$ takes the form:
+An accelerometer measures 3-axis **specific force** $\mathbf{a}$, the non-gravitational acceleration exerted on the sensor, which equals true linear acceleration minus gravity. Consequently, the raw measurement $\tilde{\mathbf{a}}$ takes the form:
 
 $$\tilde{\mathbf{a}} = \mathbf{R}_{bw}(\mathbf{a}_w - \mathbf{g}_w) + \mathbf{b}_a + \mathbf{n}_a$$
 
@@ -411,7 +421,7 @@ where:
 - $\mathbf{b}_a$: accelerometer bias
 - $\mathbf{n}_a \sim \mathcal{N}(\mathbf{0}, \sigma_a^2 \mathbf{I})$: measurement noise. Because $\sigma_a$ is specified as a continuous-time noise density ($\text{m/s}^2/\sqrt{\text{Hz}}$), discrete samples at period $\Delta t$ carry standard deviation $\sigma_a/\sqrt{\Delta t}$ (in contrast to bias random walk, which scales with $\sqrt{\Delta t}$).
 
-**Role of gravity.** The fact that an accelerometer senses gravity plays a decisive role in inertial fusion. Even when stationary, a z-up sensor reads $[0, 0, g]^\top$ rather than zero, letting the estimator observe pitch and roll directly from the gravity vector. Yaw, however, rotates around the gravity axis and leaves the gravity projection unchanged—making global yaw unobservable from an IMU alone. Standalone VIO and LIO therefore fix an arbitrary initial yaw and track relative heading, relying on a magnetometer, GNSS course, or prior map alignment whenever global yaw is required.
+**Role of gravity.** The fact that an accelerometer senses gravity plays a decisive role in inertial fusion. Even when stationary, a z-up sensor reads $[0, 0, g]^\top$ rather than zero, letting the estimator observe pitch and roll directly from the gravity vector. Yaw, however, rotates around the gravity axis and leaves the gravity projection unchanged, making global yaw unobservable from an IMU alone. Standalone VIO and LIO therefore fix an arbitrary initial yaw and track relative heading, relying on external heading observations such as a magnetometer or prior map alignment whenever global yaw is required.
 
 **Bias dynamics.** Just like the gyroscope bias, accelerometer bias is modeled as a continuous-time random walk:
 
@@ -423,9 +433,11 @@ Parameterizing the accelerometer follows the same discipline as the gyroscope:
 - **In-run bias stability**: inspect the flat Allan floor and repeatability across static thermal runs, taking care that unmodeled gravity-projection errors or mounting tilts do not masquerade as bias.
 - **Bias-random-walk driving noise**: estimate $\sigma_{ba}$ from the positive long-term Allan slope and convert it cleanly to discrete covariance at the filter's sampling rate.
 
+To extract white noise, bias stability, and random-walk parameters separately from a real IMU recording, engineers turn to Allan variance computed over static time clusters.
+
 ### 2.3.3 Allan Variance
 
-How do we separate white noise, flicker instability, and bias random walk from a single sensor stream? **Allan variance** is the standard time-domain tool for characterizing IMU noise. By recording several hours of static data and computing the variance of consecutive cluster averages across varying averaging times $\tau$, distinct noise processes reveal themselves at different timescales:
+**Allan variance** is the standard time-domain tool for separating white noise, bias instability, and random walk from a single IMU stream. By recording several hours of static data and computing the variance of consecutive cluster averages across varying averaging times $\tau$, distinct noise processes reveal themselves at different timescales:
 
 $$\sigma^2(\tau) = \frac{1}{2} \langle (\bar{y}_{k+1} - \bar{y}_k)^2 \rangle$$
 
@@ -443,7 +455,7 @@ Plotted on log-log axes, the slope of the Allan deviation $\sigma(\tau)$ identif
 
 1. **Angular random walk (ARW)**: reported in $°/\sqrt{\text{hr}}$ or $\text{rad/s}/\sqrt{\text{Hz}}$ and read at $\tau = 1\,\text{s}$ along the $-1/2$ slope line; this sets $\sigma_g$.
 2. **Velocity random walk (VRW)**: reported in $\text{m/s}/\sqrt{\text{hr}}$ or $\text{m/s}^2/\sqrt{\text{Hz}}$, giving the accelerometer white-noise density $\sigma_a$.
-3. **In-run bias stability**: often quoted by vendors as the minimum of the Allan deviation curve. Under IEEE Std 952, the bias-instability coefficient $B$ satisfies $\sigma(\tau) \approx 0.664B$ in the flat region, so $B$ equals the curve minimum divided by 0.664 (matching the `bias_instability` value computed in Chapter 3). Remember that this metric reflects static time-averaged stability rather than a lower bound on dynamic bias estimation error inside a fusion filter.
+3. **In-run bias stability**: often quoted by vendors as the minimum of the Allan deviation curve. Under IEEE Std 952, the bias-instability coefficient $B$ satisfies $\sigma(\tau) \approx 0.664B$ in the flat region, so dividing the curve minimum by 0.664 yields $B$, matching the `bias_instability` value returned by the Allan code in §3.4.4. Remember that this metric reflects static time-averaged stability rather than a lower bound on dynamic bias estimation error inside a fusion filter.
 4. **Rate random walk**: captures long-term bias drift from the $+1/2$ slope region, yielding $\sigma_{bg}$ and $\sigma_{ba}$.
 
 The following implementation computes the non-overlapping Allan deviation curve from static IMU logs and extracts the white-noise and bias-instability metrics.
@@ -527,11 +539,13 @@ def extract_imu_params(taus, adevs):
     }
 ```
 
+In real-time navigation, those noise- and bias-corrupted measurements $\tilde{\boldsymbol{\omega}}$ and $\tilde{\mathbf{a}}$ are integrated forward to propagate attitude, velocity, and position.
+
 ### 2.3.4 Strapdown Navigation Equation
 
-Having characterized IMU errors, we now turn to the equations that propagate raw inertial readings into a full 3D navigation state (attitude, velocity, and position). These are the **strapdown navigation equations**—so named because the IMU is rigidly bolted ("strapped down") to the vehicle body, shifting frame alignment from a mechanical gimbal into software.
+The **strapdown navigation equations** integrate biased, noisy IMU readings $\tilde{\boldsymbol{\omega}}, \tilde{\mathbf{a}}$ into a full 3D navigation state (attitude, velocity, and position). The name "strapdown" reflects that the IMU is rigidly bolted ("strapped down") to the vehicle body, shifting frame alignment from a mechanical gimbal into software.
 
-Under the standard VIO/LIO assumption that neglects Earth rotation and treats the local world frame as inertial, the continuous-time kinematics of the world-frame state $[\mathbf{R}, \mathbf{v}, \mathbf{p}]$ evolve as follows (whereas Earth-fixed navigation frames such as NED/ENU add Earth-rate and transport-rate correction terms):
+Standard VIO and LIO formulations neglect Earth rotation and treat the local world frame as inertial, giving the continuous-time kinematics of $[\mathbf{R}, \mathbf{v}, \mathbf{p}]$ below. In Earth-fixed navigation frames such as NED or ENU, Earth-rate and transport-rate correction terms enter the attitude and velocity equations.
 
 $$\dot{\mathbf{R}} = \mathbf{R} \cdot [\tilde{\boldsymbol{\omega}} - \mathbf{b}_g - \mathbf{n}_g]_\times$$
 
@@ -571,7 +585,7 @@ $$\mathbf{v}_{k+1} = \mathbf{v}_k + (\bar{\mathbf{a}} + \mathbf{g}) \Delta t$$
 
 $$\mathbf{p}_{k+1} = \mathbf{p}_k + \mathbf{v}_k \Delta t + \frac{1}{2}(\bar{\mathbf{a}} + \mathbf{g}) \Delta t^2$$
 
-Midpoint integration is widely used in VIO pipelines such as VINS-Mono, though every estimator has its own discretization details (for example, check FAST-LIO2's propagation equations directly in its implementation). Even a high IMU output rate does not eliminate discretization error under intense angular acceleration or sampling jitter, so choose among midpoint, RK4, and preintegration based on your platform's motion profile and error budget.
+Midpoint integration is widely used in VIO pipelines such as VINS-Mono, though discretization details vary across estimators; for example, check FAST-LIO2's propagation equations directly in its implementation. Even a high IMU output rate does not eliminate discretization error under intense angular acceleration or sampling jitter, so choose among midpoint, RK4, and preintegration based on your platform's motion profile and error budget.
 
 The Python implementation below performs midpoint strapdown propagation given gyroscope and accelerometer streams along with fixed bias estimates.
 
@@ -660,11 +674,15 @@ def imu_strapdown(gyro_data, accel_data, dt, R0, v0, p0, bg, ba, gravity):
 - After 10 s: $\frac{1}{2} \times 0.01 \times 100 = 0.5\,\text{m}$
 - After 60 s: $\frac{1}{2} \times 0.01 \times 3600 = 18\,\text{m}$
 
-Within a single minute, position error blows past typical robotic tolerances. How long an IMU remains useful open-loop depends on sensor quality, thermal stability, motion profile, initialization, and the mission's error budget—and although higher-grade INS units stretch that window, quadratic drift still wins eventually. That is why VIO and LIO pipelines **augment the state vector with the biases $\mathbf{b}_g, \mathbf{b}_a$** and refine them continuously from external camera or LiDAR updates. In parallel, learning-based inertial odometry is also advancing: [AirIO (Qiu et al., 2025)](https://arxiv.org/abs/2501.15659) enhances IMU feature observability and reports over 50% accuracy gains compared with earlier learned inertial methods on drone benchmarks.
+Within a single minute, position error blows past typical robotic tolerances. How long an IMU remains useful open-loop depends on sensor quality, thermal stability, motion profile, initialization, and the mission's error budget. Higher-grade INS units stretch that window, yet quadratic drift remains unavoidable. That is why VIO and LIO pipelines augment the state vector with the biases $\mathbf{b}_g, \mathbf{b}_a$ and refine them continuously from external camera or LiDAR updates.
+
+Recent work also combines learning with inertial integration. [AirIO (Qiu et al., RA-L 2025)](https://arxiv.org/abs/2501.15659) feeds IMU measurements directly in the body frame rather than rotating them into global coordinates. That change in input representation alone improved average accuracy by 66.7% across three drone datasets, including one simulation.
+
+When selecting actual hardware, verify the sensor's datasheet specifications and operating conditions alongside the mathematical model.
 
 ### 2.3.5 IMU Grade Classification
 
-Marketing labels such as *navigation grade*, *tactical grade*, *industrial*, and *consumer* lack standardized boundaries across vendors and application domains—and "MEMS" describes a silicon fabrication process, not a performance tier. Rather than picking an IMU from a generic grade chart or static price table, evaluate candidate hardware against explicit performance criteria and on-platform tests:
+Marketing labels such as *navigation grade*, *tactical grade*, *industrial*, and *consumer* lack standardized boundaries across vendors and application domains, and "MEMS" describes a silicon fabrication process rather than a performance tier. Rather than picking an IMU from a generic grade chart or static price table, evaluate candidate hardware against explicit performance criteria and on-platform tests:
 
 | Selection criterion | What to inspect | Validation evidence | Design impact |
 |----------|------------|----------|----------|
@@ -676,15 +694,17 @@ Marketing labels such as *navigation grade*, *tactical grade*, *industrial*, and
 
 Feed those measured noise and timing parameters directly into the mission error budget to determine what external sensors and aiding rates are needed. Because pricing fluctuates with volume and procurement date, weigh current hardware quotes alongside the engineering cost of calibration and time synchronization.
 
+While an IMU tracks rapid short-term motion at the cost of unbounded global drift, GNSS provides periodic global position fixes free of cumulative drift.
+
 ---
 
 ## 2.4 GNSS Model
 
-Because inertial integration drifts without bound, outdoor systems often pair IMUs with a Global Navigation Satellite System (GNSS)—a family encompassing GPS, GLONASS, Galileo, and BeiDou—to obtain global position fixes.
+Global Navigation Satellite System (GNSS) is the collective term for satellite constellations such as GPS, GLONASS, Galileo, and BeiDou. Whereas VIO and LIO accumulate relative motion from a starting point and inevitably drift over time, GNSS supplies absolute positions in an Earth-fixed frame to anchor long-term trajectory drift. Because satellite radio signals pick up clock offsets, atmospheric delays, and urban reflections on their way to the receiver, fusing GNSS reliably requires modeling each error source explicitly.
 
 ### 2.4.1 Pseudorange Observation Model
 
-At the most basic level, a GNSS receiver measures the apparent travel time of a coded radio signal from each visible satellite, multiplying by the speed of light $c$ to obtain a **pseudorange** $\rho$—equal to the true geometric distance plus clock offsets and atmospheric delays:
+At the most basic level, a GNSS receiver measures the apparent travel time of a coded radio signal from each visible satellite and multiplies by the speed of light $c$ to obtain a **pseudorange** $\rho$. It is called a "pseudo" range because it lumps the true geometric distance together with clock offsets and atmospheric delays:
 
 $$\rho^s = r^s + c \cdot \delta t_r - c \cdot \delta t^s + I^s + T^s + \epsilon_\rho$$
 
@@ -694,28 +714,28 @@ where:
 - $c \cdot \delta t^s$: satellite clock bias, broadcast and corrected via the navigation message
 - $I^s$: ionospheric delay caused by free electrons in the upper atmosphere (largely eliminated with dual-frequency L1/L2 receivers)
 - $T^s$: tropospheric delay caused by dry air and water vapor in the lower atmosphere (typically compensated via models such as Saastamoinen)
-- $\epsilon_\rho$: unmodeled residual error from receiver thermal noise and multipath, typically $\sigma_\rho \approx 1\text{–}5\,\text{m}$ for single-point positioning and $\sigma_\rho \approx 0.1\text{–}0.3\,\text{m}$ with dual-frequency corrections
+- $\epsilon_\rho$: unmodeled residual error from thermal noise and multipath. According to [ESA Navipedia](https://gssc.esa.int/navipedia/index.php/Receiver_noise), internal receiver noise is roughly 1% or less of the code chip length, reaching up to 3 m for GPS C/A code and about 30 cm for P code.
 
 **Positioning principle.** Solving for the three receiver coordinates $(x, y, z)$ plus the unknown receiver clock offset $\delta t_r$ requires pseudoranges from at least four satellites. Solving these nonlinear equations via least squares or a Kalman filter constitutes standard Single Point Positioning (SPP).
 
-**Multipath.** In dense urban streets, satellite signals bounce off glass and concrete facades before reaching the antenna, arriving along indirect paths that add meters—or tens of meters—of positive bias to the pseudorange. Because multipath shifts erratically with vehicle motion and surrounding geometry, robust outlier gating is indispensable whenever GNSS enters a fusion estimator.
+**Multipath.** In dense urban streets, satellite signals bounce off glass and concrete facades before reaching the antenna, arriving along indirect paths that add meters or tens of meters of positive bias to the pseudorange. Because multipath shifts erratically with vehicle motion and surrounding geometry, robust outlier gating is critical whenever GNSS enters a fusion estimator.
 
 ### 2.4.2 Carrier Phase Observation Model
 
-Beyond code pseudoranges, precision receivers track the fractional phase of the underlying RF carrier wave. While carrier-phase noise sits at the millimeter level—roughly two orders of magnitude cleaner than pseudorange noise—that alone does not yield millimeter positioning. On the L1 band (about 1575.42 MHz), one carrier cycle spans roughly 19 cm, meaning the receiver must still resolve or model the unknown integer cycle count, cycle slips, multipath, and atmospheric delays:
+Beyond code pseudoranges, carrier-phase observations reach a different tier of precision because measurement noise on the fractional phase within a single wavelength drops to the millimeter level. On the L1 band (1575.42 MHz), for example, one carrier wavelength is only about 19 cm. Realizing that precision, however, still requires resolving or modeling the unknown integer cycle count, cycle slips, multipath, and atmospheric delays:
 
 $$\Phi^s = r^s + c \cdot \delta t_r - c \cdot \delta t^s + \lambda N^s - I^s + T^s + \epsilon_\Phi$$
 
 where:
 - $\lambda$: carrier wavelength
-- $N^s$: **integer ambiguity**, the unknown whole number of carrier cycles between satellite and receiver (resolved to integers in fixed RTK and PPP-AR, or floated as real values in conventional PPP)
-- $\epsilon_\Phi \approx 1\text{–}5\,\text{mm}$: carrier-phase measurement noise (roughly 1/100 of pseudorange noise)
+- $N^s$: **integer ambiguity**, the unknown whole number of carrier cycles between satellite and receiver. Fixed RTK and PPP-AR resolve $N^s$ to an integer, whereas conventional PPP estimates it as a real-valued float.
+- $\epsilon_\Phi$: carrier-phase measurement noise, roughly 1% of the carrier wavelength, at the level of a few millimeters ([ESA Navipedia](https://gssc.esa.int/navipedia/index.php/Receiver_noise))
 
 Notice that the ionospheric delay $I^s$ enters with the opposite sign here compared with the pseudorange equation (reflecting group velocity versus phase velocity). Dual-frequency combinations eliminate or estimate first-order ionospheric error, leaving higher-order atmospheric effects and local errors to be managed.
 
 ### 2.4.3 RTK (Real-Time Kinematic)
 
-To unlock centimeter-level precision from carrier phase in real time, **RTK** combines observations from the moving rover with corrections from a nearby base station or network. Because atmospheric delays remain strongly correlated over short baselines, differencing cancels common errors—though that spatial correlation weakens as baseline length grows, and centimeter-level accuracy still depends on fixing the integer ambiguities cleanly under good signal quality.
+To achieve centimeter-level precision from carrier phase in real time, **RTK** combines observations from the moving rover with corrections from a nearby base station or network. Because atmospheric delays remain strongly correlated over short baselines, differencing cancels common errors, though that spatial correlation weakens as baseline length grows, and centimeter-level accuracy still depends on fixing the integer ambiguities cleanly under good signal quality.
 
 **Double differencing.** Forming the difference across both the rover and base station as well as a pair of satellites (target $s$ and a reference satellite) gives the double-difference carrier-phase observation:
 
@@ -725,7 +745,7 @@ Double differencing eliminates both receiver and satellite clock offsets complet
 
 ### 2.4.4 PPP (Precise Point Positioning)
 
-**PPP** achieves centimeter-level accuracy using a single standalone receiver—no local base station required. Instead of differencing against a nearby reference, PPP ingests precise satellite orbit and clock products from an external network service to strip out satellite-side errors, while estimating tropospheric and ionospheric delays directly inside the navigation state.
+**PPP** achieves centimeter-level accuracy using a single standalone receiver without a local base station. Instead of differencing against a nearby reference, PPP ingests precise satellite orbit and clock products from an external network service to strip out satellite-side errors, while estimating tropospheric and ionospheric delays directly inside the navigation state.
 
 The table below compares the practical trade-offs between RTK and PPP:
 
@@ -736,13 +756,13 @@ The table below compares the practical trade-offs between RTK and PPP:
 | Precision (after convergence) | $\sim 2\,\text{cm}$ | $\sim 5\,\text{cm}$ |
 | Coverage | Near the base station | Global |
 
-**Integrating GNSS into sensor fusion.** Global GNSS fixes anchor long-term VIO or LIO drift, though residual bias and outages still arise under multipath, frame misalignment, lever-arm offsets, or clock skew. Frameworks such as [LIO-SAM (Shan et al., 2020)](https://arxiv.org/abs/2007.00258) selectively insert qualified GNSS factors into a factor graph, guided by three essential checks:
+**Integrating GNSS into sensor fusion.** Global GNSS fixes anchor long-term VIO or LIO drift, though residual bias and drift still arise under signal outages, multipath, frame misalignment, lever-arm offsets, or clock skew. For example, [LIO-SAM (Shan et al., 2020)](https://arxiv.org/abs/2007.00258) inserts a GNSS factor into the graph only when the filter's estimated position covariance exceeds the position covariance reported by GNSS. Integrating GNSS into a fusion pipeline requires three practical steps:
 
 1. **Coordinate frame transformation**: receivers report geodetic coordinates in WGS84 (latitude, longitude, ellipsoidal height), whereas robotics estimators operate in local Cartesian frames such as ENU (East-North-Up) or NED (North-East-Down), requiring a local tangent-plane conversion.
-2. **Proper covariance scaling**: transform the receiver's 3D position covariance into the local frame before weighting measurements. Note that DOP (Dilution of Precision) is a dimensionless geometric factor, not a covariance matrix—it must be multiplied by an empirical measurement-error scale to reflect true uncertainty.
+2. **Proper covariance scaling**: transform the receiver's 3D position covariance into the local frame before weighting measurements. Note that DOP (Dilution of Precision) is a dimensionless geometric factor, not a covariance matrix, and must be multiplied by an empirical measurement-error scale to reflect true uncertainty.
 3. **Outlier rejection**: because multipath can corrupt fixes by tens of meters, apply robust loss kernels or $\chi^2$ gating to reject degraded fixes before they pull the trajectory off course.
 
-The two Python functions below illustrate a simplified ECEF pseudorange measurement model (along with its Jacobian with respect to position and clock bias) and a local tangent-plane conversion from WGS84 to ENU.
+The two Python functions below illustrate a simplified ECEF pseudorange measurement model and its Jacobian with respect to position and clock bias, alongside a local tangent-plane conversion from WGS84 to ENU.
 
 ```python
 import numpy as np
@@ -805,21 +825,23 @@ def geodetic_to_enu(lat, lon, alt, lat0, lon0, alt0):
     return np.array([east, north, up])
 ```
 
+Satellite signals anchor global position outdoors, yet they fail inside tunnels and degrade under dense fog or heavy rain. When cameras and LiDAR also struggle in adverse weather, radar steps in by emitting radio waves to measure range and relative velocity directly.
+
 ---
 
 ## 2.5 Radar Model
 
-Unlike cameras and time-of-flight LiDAR—both of which suffer in heavy rain, fog, snow, or dust—radio-frequency radar penetrates adverse weather reliably. Equally important, radar measures **relative radial velocity directly** in a single shot via the Doppler effect, rather than differentiating noisy position snapshots across frames.
+Radar is an active sensor that emits millimeter-wave radio waves and receives their reflections. Because its wavelength is much longer than visible or infrared light, it detects surroundings reliably in rain, fog, snow, and dust where cameras and LiDAR lose visibility. Moreover, radar measures line-of-sight relative velocity in a single shot via the Doppler frequency shift, a direct observable that neither standard cameras nor conventional time-of-flight LiDAR provide.
 
 ### 2.5.1 FMCW Radar Principles
 
-Automotive and robotics radars predominantly use **FMCW (Frequency Modulated Continuous Wave)** signaling. Instead of timing discrete light pulses, an FMCW radar transmits a continuous radio wave whose frequency sweeps linearly over time (a *chirp*) and recovers range and velocity from the frequency and phase differences between the transmitted wave and its echo.
+Automotive and robotics millimeter-wave radars predominantly use **FMCW (Frequency Modulated Continuous Wave)** signaling; Section 2 of the [4D radar survey by Han et al.](https://arxiv.org/abs/2306.04242) notes that nearly all current 4D radars follow this scheme. Instead of timing discrete pulses, an FMCW radar transmits a continuous radio wave whose frequency sweeps linearly over time (a *chirp*). Mixing the returning echo with the live transmission yields frequency and phase differences that recover range and velocity simultaneously.
 
 **Chirp signal.** During a single chirp of duration $T_c$, the transmitted frequency ramps linearly across bandwidth $B$ starting from $f_0$:
 
 $$f_{\text{TX}}(t) = f_0 + \frac{B}{T_c} t$$
 
-**Beat frequency and range.** An echo returning from a target at range $R$ arrives after a round-trip delay $\tau = 2R/c$ ($c$: speed of light). Mixing the delayed echo with the live transmitted chirp produces a constant difference tone—the **beat frequency**:
+**Beat frequency and range.** An echo returning from a target at range $R$ arrives after a round-trip delay $\tau = 2R/c$ ($c$: speed of light). Mixing the delayed echo with the live transmitted chirp produces a constant difference tone, the **beat frequency**:
 
 $$f_b = \frac{2BR}{cT_c}$$
 
@@ -839,35 +861,37 @@ $$v_r = \frac{\lambda \cdot f_d}{2}$$
 
 where $f_d$ is the Doppler shift and $\lambda$ is the carrier wavelength. At 77 GHz, $\lambda \approx 3.9\,\text{mm}$, making the radar sensitive to even small velocity changes.
 
-**Range-Doppler map and angle of arrival.** Applying a 2D FFT across fast-time samples (within each chirp) and slow-time chirps (across a burst) produces a **Range-Doppler map**, where each peak pinpoints a reflector's range and radial velocity simultaneously. Finally, measuring phase differences across multiple receive antennas yields angle of arrival—horizontal arrays resolve azimuth, while vertical arrays resolve elevation.
+**Range-Doppler map and angle of arrival.** Applying a 2D FFT across fast-time samples (within each chirp) and slow-time chirps (across a burst) produces a **Range-Doppler map**, where each peak pinpoints a reflector's range and radial velocity simultaneously. Finally, measuring phase differences across multiple receive antennas yields angle of arrival: horizontal arrays resolve azimuth, while vertical arrays resolve elevation.
 
-### 2.5.2 Recent Trends in 4D Imaging Radar
+### 2.5.2 4D Imaging Radar
 
-Conventional automotive radar captures only three dimensions—range, Doppler velocity, and azimuth—leaving elevation virtually unresolved. **4D imaging radar** adds high-resolution **elevation**, outputting dense 3D point clouds annotated with per-point radial velocity.
+Conventional automotive radar captures only three dimensions (range, Doppler velocity, and azimuth), leaving elevation largely unresolved and making it hard to tell an overhead highway sign from a stopped vehicle ahead. **4D imaging radar** adds high-resolution elevation, outputting 3D point clouds annotated with per-point radial velocity.
 
-To achieve finer angular resolution without physically massive dishes, 4D imaging radars synthesize large virtual antenna arrays via MIMO (Multiple Input Multiple Output): for instance, 12 transmit antennas paired with 16 receive antennas form $12 \times 16 = 192$ virtual channels, with horizontal and vertical angular resolution governed by the virtual array's aperture along each axis.
+To achieve finer angular resolution without physically massive dishes, 4D imaging radars synthesize large virtual antenna arrays via MIMO (Multiple Input Multiple Output). Pairing 12 transmit antennas with 16 receive antennas, for example, forms $12 \times 16 = 192$ virtual channels. Horizontal and vertical angular resolution are then governed by the virtual array's aperture along each axis.
 
 The table below contrasts 4D imaging radar with LiDAR across key perception properties:
 
 | Property | 4D Imaging Radar | LiDAR |
 |------|-----------------|-------|
-| Adverse-weather operation | Excellent | Weak |
-| Point density | Medium (thousands of points/frame) | High (hundreds of thousands of points/frame) |
+| Adverse-weather operation | Relatively strong (still affected by precipitation and radome attenuation) | Degraded |
+| Point density | Sparser than LiDAR (comparable to low-channel LiDAR) | High |
 | Velocity measurement | Direct (Doppler) | Not available (requires two-frame differencing; FMCW LiDAR is the exception) |
-| Angular resolution | $\sim 1°$ | $\sim 0.1°$ |
+| Horizontal angular resolution | $\sim 0.5°\text{–}1.5°$ | $0.1°\text{–}0.4°$ (VLP-16) |
 | Cost | Low to medium | Medium to high |
 | Static-object detection | Possible (depends on detection and clutter-removal settings) | Excellent |
 
-**Leveraging radar inside sensor fusion.** Radar's direct Doppler measurement brings three distinct advantages to a multi-sensor stack:
+The point-density row comes from Sections 1 and 4 of the [Han et al. survey](https://arxiv.org/abs/2306.04242). The 4D radar horizontal angular resolution reflects most dataset sensors in Table III of the same survey (VoD, TJ4DRadSet, K-Radar, NTU4DRadLM, etc.), and the LiDAR values reflect the rotation-rate specifications in the [VLP-16 datasheet](https://www.mapix.com/wp-content/uploads/2018/07/63-9229_Rev-H_Puck-_Datasheet_Web.pdf).
 
-1. **Instantaneous ego-velocity estimation**: Fitting observed radial velocities against static background reflectors recovers the platform's 3D linear velocity directly—without integrating noisy accelerometers and without temporal drift:
+**Leveraging radar inside sensor fusion.** Although radar point clouds are sparser than LiDAR, direct Doppler measurements bring three distinct advantages to a multi-sensor stack:
+
+1. **Instantaneous ego-velocity estimation**: Fitting observed radial velocities against static background reflectors recovers the platform's 3D linear velocity directly, without integrating noisy accelerometers and without temporal drift:
 
 $$v_r^{(i)} = -\mathbf{e}^{(i)\top} \mathbf{v}_{\text{ego}}$$
 
-where $\mathbf{e}^{(i)}$ is the unit bearing vector toward the $i$-th static reflector and $\mathbf{v}_{\text{ego}}$ is the radar's velocity. With three or more non-coplanar reflectors, least squares solves for $\mathbf{v}_{\text{ego}}$ in closed form.
+where $\mathbf{e}^{(i)}$ is the unit bearing vector toward the $i$-th reflector. First filter out dynamic returns from moving vehicles and pedestrians using an outlier-rejection method such as RANSAC, then solve least squares over the remaining static reflectors to recover $\mathbf{v}_{\text{ego}}$.
 
 2. **Dynamic-object segmentation**: Points whose measured Doppler velocities deviate sharply from the static-world prediction immediately stand out as moving vehicles or pedestrians.
-3. **All-weather redundancy**: When fog, heavy rain, or dust blinds cameras and LiDAR, radar provides an independent exteroceptive anchor—though real-world range and clutter still depend on precipitation intensity, frequency band, antenna design, and signal-processing thresholds.
+3. **All-weather redundancy**: When fog, heavy rain, or dust degrades cameras and LiDAR, radar provides an independent exteroceptive anchor, though real-world range and clutter still depend on precipitation intensity, frequency band, antenna design, and signal-processing thresholds.
 
 The Python functions below implement beat-frequency range conversion and least-squares ego-velocity estimation from static Doppler returns.
 
@@ -907,17 +931,19 @@ def estimate_ego_velocity(bearings, doppler_velocities):
     return v_ego
 ```
 
-Because radar measures radial velocity directly—an observable that neither standard cameras nor time-of-flight LiDAR provide—it plays an increasingly central role in modern multi-sensor fusion architectures (→ Chapter 8).
+In deployed pipelines, wrapping `estimate_ego_velocity` inside a RANSAC loop that selects static reflectors yields a reliable velocity constraint even when cameras lose visibility or LiDAR enters a long, featureless tunnel.
+
+Beyond the five primary modalities (camera, LiDAR, IMU, GNSS, and radar), real robots and vehicles add auxiliary sensors tailored to their kinematics and operating environment.
 
 ---
 
 ## 2.6 Other Sensors
 
-Beyond cameras, LiDAR, IMUs, GNSS, and radar, practical robots frequently incorporate auxiliary sensors. Though insufficient for full 3D navigation on their own, these lightweight modalities provide targeted constraints—such as wheel motion, vertical altitude, magnetic heading, or indoor range—that shore up primary sensors in degenerate regimes.
+Beyond cameras, LiDAR, IMUs, GNSS, and radar, practical robots frequently incorporate auxiliary sensors. Though insufficient for full 3D navigation on their own, these lightweight modalities provide targeted constraints such as wheel motion, vertical altitude, magnetic heading, or indoor range, shoring up primary sensors in degenerate regimes.
 
 ### 2.6.1 Wheel Odometry
 
-Wheel encoders are among the simplest proprioceptive sensors, counting axle rotations to infer ground displacement.
+Wheel encoders are proprioceptive sensors that count axle rotations to estimate travel distance and yaw change. On wheeled ground robots and vehicles, they provide the cheapest and most dependable short-term reference for velocity and displacement.
 
 **Observation model.** For a differential-drive mobile robot with wheel radius $r$ and track width $d$, incremental left and right wheel rotations $\Delta \theta_L$ and $\Delta \theta_R$ yield forward travel $\Delta s$ and heading change $\Delta \psi$:
 
@@ -927,19 +953,19 @@ For passenger vehicles using **Ackermann steering**, the kinematic bicycle appro
 
 $$\dot{x} = v \cos\psi, \quad \dot{y} = v \sin\psi, \quad \dot{\psi} = \frac{v \tan\delta}{L}$$
 
-**Slip model.** Real tires never roll without slip—especially on wet pavement, loose gravel, or during hard acceleration and braking. The longitudinal **slip ratio** quantifies this discrepancy:
+**Slip model.** Real tires never roll without slip, especially on wet pavement, loose gravel, or during hard acceleration and braking. The longitudinal **slip ratio** quantifies this discrepancy:
 
 $$s = \frac{v_{\text{wheel}} - v_{\text{actual}}}{v_{\text{actual}}}$$
 
-Because wheel odometry accuracy collapses under slip, fusion filters employ an **adaptive observation covariance**: whenever slip is detected (for example, by comparing wheel speed against IMU or visual motion), wheel-odometry uncertainty is inflated so other sensors govern the estimate.
+Because wheel odometry accuracy collapses under slip, fusion filters employ an **adaptive observation covariance**. Whenever slip is detected (for example, by comparing wheel speed against IMU or visual motion), the filter inflates wheel-odometry uncertainty so other sensors govern the estimate.
 
-**Role in sensor fusion.** When tires grip well, wheel odometry delivers crisp short-term velocity and displacement updates—especially along straight paths—suppressing IMU drift inside featureless tunnels or long corridors. Several extensions of VINS-Mono, for example, add explicit wheel-odometry factors to prevent scale and velocity drift during constant-velocity driving.
+**Role in sensor fusion.** When tires grip well, wheel odometry delivers crisp short-term velocity and displacement updates, especially along straight paths, suppressing IMU drift inside tunnels or featureless straight roads. In fact, [Liu et al. (IROS 2019)](https://doi.org/10.1109/IROS40897.2019.8967607) demonstrated joint IMU-odometer pre-integration integrated into a VINS-Mono-style sliding-window optimizer.
 
 ### 2.6.2 Barometer
 
-A barometer estimates **altitude** from ambient atmospheric pressure.
+Double-integrating an accelerometer for altitude causes rapid vertical drift from uncompensated bias. A barometer is a compact sensor that senses ambient atmospheric pressure to track altitude changes and arrest that vertical drift.
 
-**Observation model.** Under the International Standard Atmosphere (ISA), pressure $P$ maps to altitude $h$ via:
+**Observation model.** Under the International Standard Atmosphere (ISA), pressure $P$ maps to altitude $h$ via a power-law relation:
 
 $$h = \frac{T_0}{L}\left(1 - \left(\frac{P}{P_0}\right)^{\frac{RL}{g_0}}\right)$$
 
@@ -961,11 +987,11 @@ meaning roughly every $12.0\,\text{Pa}$ drop corresponds to $1\,\text{m}$ of cli
 - Short-term precision: $\pm 0.1\text{–}0.5\,\text{m}$ (highly responsive to small vertical motions)
 - Long-term precision: $\pm 1\text{–}10\,\text{m}$ (slow drift driven by shifting weather fronts)
 
-**Role in sensor fusion.** Barometers provide a direct vertical constraint that arrests IMU vertical drift, making them indispensable for drone altitude hold. Because ambient barometric pressure drifts with changing weather, however, estimators generally fuse relative pressure differences rather than raw absolute altitude—and indoors, must guard against transient pressure spikes caused by HVAC systems or opening doors.
+**Role in sensor fusion.** Barometers provide a direct vertical constraint that arrests IMU vertical drift, making them especially effective for holding steady altitude during drone hovering. Because ambient barometric pressure drifts with changing weather, however, estimators generally fuse relative pressure differences rather than raw absolute altitude, and indoors must guard against transient pressure spikes caused by HVAC systems or opening doors.
 
 ### 2.6.3 Magnetometer
 
-A 3-axis magnetometer measures the local magnetic field vector. When roll and pitch are known, hard- and soft-iron distortions are calibrated out, and external magnetic interference is minimal, it supplies a heading relative to geomagnetic north (which converts to true north once local magnetic declination is added).
+A 3-axis magnetometer measures the local magnetic field vector. When roll and pitch are known, hard- and soft-iron distortions are calibrated out, and external magnetic interference is minimal, it supplies a heading relative to geomagnetic north. Adding local magnetic declination converts that reading to true north.
 
 **Observation model.** In practice, nearby ferromagnetic structures and electronics distort Earth's field $\mathbf{m}_w$ (roughly $25\text{–}65\,\mu\text{T}$ depending on geographic location):
 
@@ -985,11 +1011,11 @@ This expression assumes an NED world frame, an x-forward / y-right / z-down body
 **Limitations and cautions:**
 - **Severe environmental distortion**: steel rebar in concrete buildings, vehicle chassis, and indoor infrastructure easily skew magnetic headings by tens of degrees.
 - **Electromagnetic interference**: high-current power lines, ESCs, and motors introduce dynamic magnetic fields correlated with throttle.
-- **Auxiliary weighting**: consequently, fusion filters treat magnetometers cautiously—accepting heading updates only when field-norm consistency checks pass, or down-weighting them adaptively.
+- **Auxiliary weighting**: consequently, fusion filters treat magnetometers cautiously, accepting heading updates only when field-norm consistency checks pass, or down-weighting them adaptively.
 
 ### 2.6.4 UWB (Ultra-Wideband)
 
-Ultra-Wideband (UWB) radios emit nanosecond-scale pulses across wide bandwidths (500 MHz or more) to measure node-to-node **range** with decimeter precision, making UWB a popular indoor alternative where GNSS signals fail.
+Ultra-Wideband (UWB) radios emit nanosecond-scale pulses across wide bandwidths (500 MHz or more) to measure node-to-node range with decimeter precision, making UWB a popular indoor alternative where GNSS signals fail.
 
 **Observation model (Two-Way Ranging, TWR).** Measuring round-trip pulse time $t_{\text{round}}$ and subtracting the responder's turnaround delay $t_{\text{reply}}$ avoids requiring tight clock synchronization between nodes:
 
@@ -999,13 +1025,13 @@ where $n_d$ is range noise, typically $\sigma_d \approx 5\text{–}30\,\text{cm}
 
 **Non-Line-of-Sight (NLOS) bias.** When walls, furniture, or human bodies block the direct path, the UWB signal arrives via slower refracted or reflected paths, systematically inflating measured ranges. Robust UWB localization therefore relies on NLOS detection and outlier rejection.
 
-**Role in sensor fusion.** Fixed UWB anchors localize a mobile tag within the anchor network's coordinate frame (which becomes a global position only if those anchors are surveyed into a global frame). Fused with VIO, UWB ranges bound long-term trajectory drift whenever anchor geometry is well conditioned and NLOS bias is controlled.
+**Role in sensor fusion.** Fixed UWB anchors localize a mobile tag within the anchor network's coordinate frame, which becomes a global position only when those anchors are surveyed into a global frame. Fused with VIO, UWB ranges bound long-term trajectory drift whenever anchor geometry is well conditioned and NLOS bias is controlled.
 
 **Trilateration equations.** With $N_a$ anchors at known coordinates $\mathbf{a}_i$, each range measurement constrains the unknown tag position $\mathbf{p}$ to a sphere:
 
 $$d_i = \|\mathbf{p} - \mathbf{a}_i\| + n_{d,i}, \quad i = 1, \ldots, N_a$$
 
-Three anchors suffice to fix a 2D position, whereas 3D localization requires at least four non-coplanar anchors—if all anchors lie at the same elevation, the linearized system below loses observability along $z$.
+Three anchors suffice to fix a 2D position, whereas 3D localization requires at least four non-coplanar anchors; if all anchors lie at the same elevation, the linearized system below loses observability along $z$.
 
 The Python function below solves 3D trilateration by subtracting anchor 0's squared range from the remaining anchors to form a linear least-squares system.
 
@@ -1044,11 +1070,13 @@ def uwb_trilateration(anchor_positions, ranges):
     return position
 ```
 
+In a real fusion filter, this algebraic trilateration solution serves as an initial position. The raw per-anchor range residuals $\| \mathbf{p} - \mathbf{a}_i \| - d_i$ then enter the nonlinear observation model $h(\mathbf{x})$ directly so the optimizer can reject NLOS outliers on a per-anchor basis.
+
 ---
 
 ## Summary
 
-Every sensor discussed in this chapter reduces raw physical phenomena—photons, laser echoes, specific forces, radio chirps, pressure gradients, or magnetic fields—to a mathematical observation model paired with characteristic failure modes and noise statistics. The table below brings these models and validation criteria together as a quick reference.
+The table below summarizes the observation models, main noise sources, and field validation criteria for all ten sensors.
 
 | Sensor | Observation | Observation model | Main noise sources | Validation basis |
 |------|--------|----------|-------------|------------------|
@@ -1056,11 +1084,11 @@ Every sensor discussed in this chapter reduces raw physical phenomena—photons,
 | LiDAR | 3D point $(r, \alpha, \omega)$ | Range-bearing | Range noise, beam divergence, mixed pixel | Device datasheet + residual tests by range, surface, and incidence angle |
 | IMU (gyro) | Angular velocity $\boldsymbol{\omega}$ | $\tilde{\boldsymbol{\omega}} = \boldsymbol{\omega} + \mathbf{b}_g + \mathbf{n}_g$ | Bias, random walk | Device datasheet + Allan, temperature, and vibration tests |
 | IMU (accel) | Specific force $\mathbf{a}$ | $\tilde{\mathbf{a}} = \mathbf{R}_{bw}(\mathbf{a}_w-\mathbf{g}_w) + \mathbf{b}_a + \mathbf{n}_a$ | Bias, random walk | Device datasheet + Allan, temperature, and vibration tests |
-| GNSS | Pseudorange $\rho$ | $\rho = r + c\delta t_r + I + T + \epsilon$ | Multipath, ionosphere, troposphere | Target-environment logs by receiver and correction status |
+| GNSS | Pseudorange $\rho$, carrier phase $\Phi$ | $\rho = r + c\delta t_r + I + T + \epsilon_\rho$, $\Phi = r + c\delta t_r + \lambda N - I + T + \epsilon_\Phi$ | Multipath, ionosphere, troposphere, integer ambiguity, cycle slip | Target-environment logs by receiver and correction status |
 | Radar | Range, Doppler, bearing | FMCW beat frequency | Clutter, multipath | Device range/velocity/angular resolution + tests by target, RCS, and weather |
-| Wheel odom. | Rotation count | $\Delta s = r \Delta\theta$ | Slip | Repeated trajectories by surface, load, and slip condition |
+| Wheel odom. | Rotation count | $\Delta s = r(\Delta\theta_L + \Delta\theta_R)/2$ | Slip | Repeated trajectories by surface, load, and slip condition |
 | Barometer | Pressure $P$ | $h = f(P)$ | Weather change | Repeated static, temperature, and weather-condition measurements |
-| Magnetometer | Magnetic field $\mathbf{m}$ | $\tilde{\mathbf{m}} = \mathbf{R}_{bw}\mathbf{m}_w + \mathbf{b} + \mathbf{n}$ | Hard/soft iron | Calibration residual + magnetic-interference test at the operating site |
+| Magnetometer | Magnetic field $\mathbf{m}$ | $\tilde{\mathbf{m}} = (\mathbf{I}+\mathbf{S})\mathbf{R}_{bw}\mathbf{m}_w + \mathbf{b} + \mathbf{n}$ | Hard/soft iron | Calibration residual + magnetic-interference test at the operating site |
 | UWB | Range $d$ | $d = \|\mathbf{p} - \mathbf{a}\| + n$ | NLOS | Per-anchor LOS/NLOS range residuals |
 
-Yet even a flawless observation model fails if its parameters are inaccurate—or if two sensors disagree on where they sit on the robot and what time their clocks report. Turning these individual equations into a consistent multi-sensor pipeline requires **calibration** to pin down each sensor's intrinsics, the rigid transforms between sensors, and any clock offsets—the subject of Chapter 3.
+Even an accurate physical observation model produces biased estimates if intrinsic parameters are inaccurate or if inter-sensor extrinsics and clock synchronization are misaligned. Determining each sensor's intrinsic parameters alongside geometric and temporal alignment across devices is the task of **calibration** (→ Chapter 3).

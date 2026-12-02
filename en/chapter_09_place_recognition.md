@@ -1,9 +1,9 @@
-# Chapter 9. Place Recognition
+# Ch.9 — Place Recognition
 
-Even tightly coupled multi-sensor odometry (Chapter 8) accumulates trajectory drift over long runs wherever absolute references such as GNSS are absent. Reversing that drift requires recognizing previously visited locations from current sensor streams and handing verified candidates to the loop closure pipeline (→ Chapter 10).
+Even tightly coupled multi-sensor odometry accumulates trajectory drift over long runs wherever absolute references such as GNSS are absent (→ Chapter 8). Correcting that accumulated drift requires the robot to recognize previously visited locations. **Place recognition** identifies these revisit candidates, which then pass through geometric verification to provide constraints for loop closure (→ Chapter 10).
 
-> Answering the core question: "Have I seen this place before?"
-> Place recognition supplies candidates for loop closure while also supporting multi-session map merging and global relocalization.
+> Place recognition asks whether the robot has seen the current location before.
+> It generates loop closure candidates and also supports multi-session SLAM (merging maps built across separate runs) and relocalization.
 
 ---
 
@@ -11,7 +11,9 @@ Even tightly coupled multi-sensor odometry (Chapter 8) accumulates trajectory dr
 
 ### 9.1.1 Place Recognition vs Loop Closure Detection
 
-**Place Recognition (PR)** is a standalone retrieval problem: given a current sensor observation, which entry in a database depicts the same physical place? It can be posed and evaluated independently of any trajectory estimator. **Loop Closure Detection**, by contrast, operates inside a SLAM system to verify whether the robot has actually returned to a past pose. Place recognition retrieves visually or geometrically similar candidates, and the loop closure pipeline applies **geometric verification** before admitting valid matches into the pose graph:
+**Place Recognition (PR)** is a standalone retrieval problem: given a current sensor observation, which entry in a database depicts the same physical place? It can be posed and evaluated independently of any SLAM graph or trajectory estimator.
+
+**Loop Closure Detection**, by contrast, operates inside a SLAM pipeline to verify whether the robot has actually returned to a previously visited location. Place recognition retrieves visually or geometrically similar candidate frames, and the loop closure pipeline applies geometric verification so that only matches passing that check are admitted into the pose graph.
 
 ```
 Loop Closure Detection Pipeline:
@@ -23,16 +25,16 @@ Loop Closure Detection Pipeline:
 └─────────────┘    └────────────────┘    └───────────────────┘    └─────────────┘
 ```
 
-Querying at scale makes retrieval complexity a primary design constraint. Comparing a query against all $N$ past frames costs $O(N)$ per query and $O(N^2)$ across an entire sequence. Global descriptors paired with an exact scan remain $O(N)$, whereas inverted, tree-based, and approximate-nearest-neighbor indexes reduce average query latency subject to data-distribution and recall trade-offs.
+Search complexity must also be accounted for. Comparing a query's global descriptor against all $N$ past frames (exact search) costs $O(N)$ per query and $O(N^2)$ across an entire sequence. To keep real-time SLAM from stalling as trajectories grow, systems use inverted indexes, trees, or approximate nearest neighbor (ANN) indexes to reduce average query cost. The actual speedup depends on the descriptor distribution and the recall loss the system can tolerate.
 
 ### 9.1.2 Retrieval Pipeline
 
-Place recognition follows the standard four-stage architecture of information retrieval:
+Most place recognition systems follow the standard information retrieval workflow: compressing high-dimensional sensor observations into fixed-length vectors, indexing them, retrieving the closest candidates at query time, and passing them to geometric verification.
 
-1. **Encoding**: Compress each observation—image, point cloud, or both—into a fixed-length **global descriptor**.
-2. **Indexing**: Register database descriptors in a searchable index such as a kd-tree or FAISS.
-3. **Retrieval**: Fetch the database entries closest to the query in descriptor space.
-4. **Re-ranking & Verification**: Filter top candidates geometrically to eliminate perceptual aliasing before confirming a match.
+1. **Encoding**: Convert each observation (image, point cloud, or both) into a fixed-length **global descriptor** summarizing the entire observation.
+2. **Indexing**: Register all database descriptors in a fast search index such as a kd-tree or FAISS.
+3. **Retrieval**: Retrieve the top-$k$ database descriptors closest to the query descriptor in distance.
+4. **Re-ranking & Verification**: Apply geometric verification to the retrieved candidates to filter out false matches that merely look similar and confirm the final match.
 
 At the core of the retrieval step is nearest-neighbor search across the database $\mathcal{D}$:
 
@@ -40,19 +42,23 @@ $$
 q^* = \arg\min_{q \in \mathcal{D}} d(\mathbf{f}(\text{query}), \mathbf{f}(q))
 $$
 
-Here $\mathbf{f}(\cdot)$ maps an observation to its global descriptor, and $d(\cdot, \cdot)$ measures descriptor distance—typically L2 or cosine distance.
+Here $\mathbf{f}(\cdot)$ maps an observation to its global descriptor vector, and $d(\cdot, \cdot)$ measures descriptor distance (typically L2 or cosine distance).
 
 ### 9.1.3 Evaluation Metrics
 
-Evaluating a place recognition method requires balancing retrieval accuracy against false-positive risk and runtime latency. The primary accuracy metric is **Recall@N**, defined as the fraction of queries whose top-$N$ retrieved candidates include at least one true match:
+Evaluating a place recognition method requires balancing retrieval accuracy against false-positive cost, so three criteria are commonly tracked.
+
+**Recall@N**: The fraction of queries whose top-$N$ closest candidates in descriptor space include at least one true match. It is a standard metric reported across VPR papers such as NetVLAD, AnyLoc, and SALAD.
 
 $$
 \text{Recall@N} = \frac{|\{q : \text{top-}N \text{ candidates contain the correct match for query } q\}|}{|\text{total queries}|}
 $$
 
-While **Recall@1** tests whether the single top-ranked candidate succeeds, a SLAM system typically passes top-$k$ candidates to geometric verification based on its compute budget and false-positive cost, so Recall@$k$, precision-recall curves, and query latency should all be reported together. Tracing a **Precision-Recall Curve** across similarity thresholds is especially revealing for SLAM, where even one accepted false-positive loop closure can corrupt the entire pose graph—favoring high precision even at the expense of some recall.
+Here **Recall@1** measures the fraction of queries where the very first retrieved candidate is correct. However, a SLAM system passes top-$k$ candidates to geometric verification within its latency and false-positive budget, so Recall@$k$, precision-recall curves, and query latency should all be evaluated together.
 
-What counts as a "correct match" depends on the benchmark protocol—some rely on spatial distance, others on field-of-view overlap or relative pose thresholds. Several outdoor VPR benchmarks adopt a 25 m GPS radius, though that radius is not universal across indoor or dense urban datasets. The function below computes Recall@N from descriptor and ground-truth position matrices:
+**Precision-Recall Curve**: Plots the precision-recall trade-off as the descriptor similarity threshold varies. Unlike general image search, in SLAM a single accepted false-positive loop closure can severely distort the entire pose graph, making threshold selection that preserves high precision critical even at some cost to recall.
+
+**Ground Truth Definition**: The criterion for whether two frames depict the "same place" is not fixed; each dataset's annotation protocol sets it based on spatial distance, field-of-view overlap, or pose difference. Some outdoor VPR benchmarks use a 25 m GPS radius as the positive threshold, but applying that value directly to smaller-scale datasets such as indoor rooms or narrow alleys skews evaluation. In the code below, `threshold_m=25.0` is likewise an illustrative value to demonstrate how the calculation works.
 
 ```python
 import numpy as np
@@ -94,29 +100,36 @@ def compute_recall_at_n(query_descriptors, db_descriptors,
     return recalls
 ```
 
+Running this function returns a dictionary of Recall@N values for each $N$, showing how recall rises as the candidate pool widens. In real systems, this retrieval pipeline is adapted to the physical characteristics of camera imagery and LiDAR scans.
+
 ---
 
 ## 9.2 Visual Place Recognition (VPR)
 
-Visual Place Recognition seeks to identify revisited locations from camera imagery alone, making it both the earliest and most extensively developed branch of place recognition.
+Visual Place Recognition (VPR) identifies places from a single camera image or a sequence of images. The field has progressed from local-feature frequency histograms (BoW) to cluster-residual aggregation (VLAD), differentiable end-to-end learning (NetVLAD), and more recently large-scale pre-trained vision foundation models.
 
 ### 9.2.1 Classical Method: Bag of Words (BoW)
 
-Introduced in **[Video Google (Sivic & Zisserman, 2003)](https://www.robots.ox.ac.uk/~vgg/publications/2003/Sivic03/)**, the **Bag of Visual Words** model adapted document retrieval directly to image search. First, local descriptors such as SIFT or ORB extracted from a training corpus are clustered via k-means into $K$ centers called "visual words." Each image's descriptors are then hard-assigned to their nearest cluster centers to form a $K$-dimensional frequency histogram.
+An early breakthrough in VPR came from adapting text-retrieval techniques to images in **[Video Google (Sivic & Zisserman, 2003)](https://www.robots.ox.ac.uk/~vgg/publications/2003/Sivic03/)**, using a Bag of Visual Words model. Just as documents can be summarized by word counts, images are converted into frequency vectors of "visual words" for fast comparison. The pipeline has five steps:
 
-Because common visual features carry little discriminative power, raw counts are reweighted via TF-IDF (Term Frequency – Inverse Document Frequency):
+1. **Visual Vocabulary Construction**: Local features (such as SIFT or ORB) are extracted from a large image set and clustered via k-means in descriptor space into $K$ clusters. Each cluster center serves as a "visual word."
+2. **Image Representation**: Each local feature in an incoming image is hard-assigned to its nearest visual word, and word counts are accumulated into a $K$-dimensional histogram.
+3. **TF-IDF Weighting**: Using raw counts alone lets common textures such as foliage or asphalt dominate the score. To prevent this, counts are weighted using TF-IDF (Term Frequency – Inverse Document Frequency) from text retrieval:
 
 $$
 w_{i,d} = \underbrace{\frac{n_{i,d}}{n_d}}_{\text{TF}} \cdot \underbrace{\log \frac{N}{N_i}}_{\text{IDF}}
 $$
 
-Here $n_{i,d}$ counts occurrences of visual word $i$ in image $d$, $n_d$ is the total word count in image $d$, $N$ is the database size, and $N_i$ is the number of database images containing word $i$. High TF emphasizes words frequent in the current frame, while high IDF upweights rare, distinctive words across the database. Storing an **inverted index** from each visual word to the images containing it avoids exhaustive scans at query time; candidates sharing query words are then ranked by cosine similarity between TF-IDF vectors:
+Here $n_{i,d}$ is the number of times visual word $i$ appears in image $d$, $n_d$ is the total number of visual words in image $d$, $N$ is the total number of database images, and $N_i$ is the number of images containing visual word $i$. The TF term emphasizes words frequent in the current image, while the IDF term assigns higher weight to words rare across the database as more discriminative cues.
+
+4. **Inverted Index**: Each visual word stores a list of image IDs in which it appears. At query time, instead of scanning the entire database, only candidate images sharing at least one query word are inspected.
+5. **Similarity Ranking**: Candidates are ranked by cosine similarity between their TF-IDF vectors and the query vector:
 
 $$
 \text{sim}(\mathbf{v}_q, \mathbf{v}_d) = \frac{\mathbf{v}_q \cdot \mathbf{v}_d}{\|\mathbf{v}_q\| \cdot \|\mathbf{v}_d\|}
 $$
 
-In real-time feature-based SLAM, **DBoW2** (used across the ORB-SLAM family) organizes the visual vocabulary into a hierarchical k-means tree for fast quantization and candidate scoring. The simplified class below illustrates BoW quantization, dynamic IDF updating, and inverted-index retrieval from scratch:
+A widely used implementation in real-time SLAM systems is **DBoW2**. To search large vocabularies quickly, DBoW2 uses a hierarchical k-means tree, and both the ORB-SLAM series and VINS-Mono adopt it for loop-candidate retrieval. The `SimpleBoW` class below distills how a flat vocabulary, inverted index, and dynamic IDF updates work together:
 
 ```python
 import numpy as np
@@ -204,55 +217,73 @@ class SimpleBoW:
         return sorted_results[:top_k]
 ```
 
-Despite its speed, BoW suffers from heavy quantization loss—collapsing distinct local features onto identical visual words—sensitive dependence on vocabulary size $K$, and only whatever illumination or viewpoint invariance the underlying SIFT or ORB descriptors provide.
+Although BoW is fast and straightforward to implement, quantizing similar features into integer word IDs loses substantial fine-grained information from the original descriptors. Its tolerance to illumination and viewpoint changes is also bounded by the underlying local features (such as SIFT or ORB), and retrieval quality is sensitive to the choice of vocabulary size $K$.
 
 ### 9.2.2 VLAD and Fisher Vector
 
-To recover the detail discarded by BoW histograms, residual aggregation methods encode how each local descriptor deviates from its assigned cluster center. In **[VLAD (Vector of Locally Aggregated Descriptors, Jégou et al., 2010)](https://doi.org/10.1109/CVPR.2010.5540039)**, each cluster $k$ accumulates the vector residuals of descriptors assigned to it:
+To recover the descriptor detail lost to quantization, residual aggregation methods accumulate **residuals** relative to cluster centers instead of merely counting how often each visual word occurs.
+
+In **[VLAD (Vector of Locally Aggregated Descriptors, Jégou et al., 2010)](https://doi.org/10.1109/CVPR.2010.5540039)**, each cluster $k$ sums the difference vectors between its assigned features and the cluster center $\mathbf{c}_k$:
 
 $$
 \mathbf{V}_k = \sum_{i: \text{NN}(\mathbf{x}_i) = k} (\mathbf{x}_i - \mathbf{c}_k)
 $$
 
-Concatenating every cluster residual $\mathbf{V}_k$ yields $\mathbf{V} = [\mathbf{V}_1^T, \mathbf{V}_2^T, \ldots, \mathbf{V}_K^T]^T$ of dimension $K \times D$. **Fisher Vector** generalizes this idea by modeling visual words with a Gaussian Mixture Model (GMM) and encoding both first- and second-order statistics normalized by the square root of the Fisher Information Matrix, doubling dimensionality to $2KD$. Whether Fisher Vector or VLAD retrieves better depends on the metric, dataset, and normalization; VLAD can be viewed as a streamlined special case, and at equal dimensionality the two often perform comparably or favor VLAD.
+Concatenating all $D$-dimensional cluster residual vectors $\mathbf{V}_k$ yields the full VLAD descriptor $\mathbf{V} = [\mathbf{V}_1^T, \mathbf{V}_2^T, \ldots, \mathbf{V}_K^T]^T$ of dimension $K \times D$. Even when word frequencies match, differences in how features are distributed around a center produce different residual sums, preserving far richer cues than BoW.
+
+Its counterpart **Fisher Vector** models visual words with a Gaussian Mixture Model (GMM) instead of fixed centers. It records first- and second-order statistics for each Gaussian component normalized by the square root of the Fisher Information Matrix, doubling dimensionality to $2KD$.
+
+Which method retrieves better depends on the evaluation metric, dataset, and normalization settings. [Jégou et al. (2010)](https://inria.hal.science/inria-00548637/document) interpreted VLAD as a simplified form of Fisher Vector and compared VLAD against mean-only Fisher Vector at equal dimensionality in Table 1. On Holidays mAP, the two were virtually identical at 2,048 dimensions (0.496 vs 0.497), while at 8,192 dimensions VLAD (0.526) outperformed Fisher Vector (0.495).
 
 ### 9.2.3 NetVLAD: The Baseline for Learning-Based VPR
 
-**[NetVLAD (Arandjelović et al., 2016)](https://arxiv.org/abs/1511.07247)** made VLAD end-to-end trainable by turning descriptor aggregation into a **differentiable CNN layer**. In classical VLAD, hard assignment (1 if $\text{NN}(\mathbf{x}_i) = k$, else 0) blocks gradient flow. NetVLAD replaces that step with a softmax soft assignment:
+While VLAD aggregates residuals effectively, it remained a hand-crafted pipeline built around separately trained k-means centers. **[NetVLAD (Arandjelović et al., 2016)](https://arxiv.org/abs/1511.07247)** redesigned VLAD aggregation as a **differentiable CNN layer**, allowing the entire network from feature extraction through aggregation to be trained end-to-end for place recognition.
+
+The obstacle was that classical VLAD's hard assignment (1 if $\text{NN}(\mathbf{x}_i) = k$, else 0) is a step function and therefore non-differentiable. NetVLAD replaces it with a smooth softmax **Soft Assignment** to enable backpropagation:
 
 $$
 \bar{a}_k(\mathbf{x}_i) = \frac{e^{\mathbf{w}_k^T \mathbf{x}_i + b_k}}{\sum_{k'} e^{\mathbf{w}_{k'}^T \mathbf{x}_i + b_{k'}}}
 $$
 
-Expanding Euclidean distance assignment $e^{-\alpha\|\mathbf{x}_i - \mathbf{c}_k\|^2}$ shows that setting $\mathbf{w}_k = 2\alpha\mathbf{c}_k$ and $b_k = -\alpha\|\mathbf{c}_k\|^2$ recovers soft assignment while allowing these parameters and cluster centers to adapt during training. Aggregating weighted residuals produces the NetVLAD matrix:
+Expanding VLAD's Euclidean distance weighting $e^{-\alpha\|\mathbf{x}_i - \mathbf{c}_k\|^2}$ and canceling common terms produces a linear form with $\mathbf{w}_k = 2\alpha\mathbf{c}_k$ and $b_k = -\alpha\|\mathbf{c}_k\|^2$. NetVLAD decouples $\mathbf{w}_k$, $b_k$, and the cluster centers $\mathbf{c}_k$ as independent learnable parameters so cluster assignments adapt directly for place discrimination.
+
+Once the soft weights are computed, the weighted residuals are summed into a differentiable matrix output:
 
 $$
 \mathbf{V}(j, k) = \sum_{i=1}^{N} \bar{a}_k(\mathbf{x}_i) (x_i(j) - c_k(j))
 $$
 
-Intra-normalizing, flattening, and L2-normalizing this $D \times K$ matrix yields the final global descriptor.
+Intra-normalizing each column of this $D \times K$ matrix, flattening it into a 1D vector, and applying L2 normalization produces the final global descriptor.
 
-Because nearby GPS coordinates do not guarantee overlapping camera viewpoints—images from opposite directions share a coordinate without sharing a scene—NetVLAD trains with **weakly supervised** triplet ranking on Google Street View Time Machine imagery. Geographically proximate frames form a candidate positive set from which the closest match in feature space is selected as $p^+$, while distant frames yield hard negatives $p^-$ under margin $m$:
+For training, NetVLAD used Google Street View Time Machine imagery spanning multiple years of the same streets, adopting **weakly supervised** learning because only GPS coordinates are available. Nearby GPS positions do not guarantee overlapping views, since cameras at the same spot may face opposite directions. Geographically proximate frames are therefore grouped as potential positives, and the frame closest in feature space is chosen as $p^+$. Conversely, distant frames that still look confusingly similar serve as hard negatives $p^-$, and a triplet ranking loss pushes them apart:
 
 $$
 \mathcal{L} = \sum_{(q, p^+, p^-)} \max\left(0, m + d(\mathbf{f}(q), \mathbf{f}(p^+)) - d(\mathbf{f}(q), \mathbf{f}(p^-))\right)
 $$
 
-Built on a VGG-16 backbone, NetVLAD reached roughly 84.3% Recall@1 on Pitts250k and 86.3% on Pitts30k, outperforming the hand-crafted descriptors of its era and establishing the standard baseline for learned VPR.
+Here $m$ is the minimum distance margin enforced between positive and negative pairs. According to the paper, AlexNet+NetVLAD trained this way reached 81.0% Recall@1 on Pitts250k-test, a 47% relative improvement over off-the-shelf AlexNet+VLAD (55.0%), while the best VGG-16 results were reported only in plots.
 
 ### 9.2.4 AnyLoc: Foundation-Model-Based Universal VPR
 
-**[AnyLoc (Keetha et al., 2023)](https://arxiv.org/abs/2308.00688)** investigates whether zero-shot place recognition can generalize across diverse environments without VPR-specific training by pairing self-supervised foundation-model features with classical unsupervised VLAD. Rather than taking the global CLS token, AnyLoc extracts **dense patch features** from an intermediate layer of DINOv2 ViT-G/14—preserving local spatial structure that a single token discards—clusters them with k-means into a visual vocabulary, and aggregates residuals with hard-assignment VLAD. The paper evaluates PCA groupings across Urban, Indoor, Aerial, SubT, Degraded, and Underwater domains using domain-specific vocabularies; both layer selection and vocabulary design depend on the target backbone and domain and should be validated on new deployments.
+After NetVLAD, VPR research largely pursued stronger losses and backbones trained on dedicated place recognition datasets. **[AnyLoc (Keetha et al., RA-L 2024)](https://arxiv.org/abs/2308.00688)** took the opposite approach, asking whether representations extracted from a large self-supervised foundation model (DINOv2) can recognize places across diverse environments without any VPR-specific training.
 
-Self-supervised on 142 million images, [DINOv2 (Oquab et al., 2023)](https://arxiv.org/abs/2304.07193) learns representations that transfer well across appearance shifts without place labels, though they do not automatically solve repetitive architectural geometry, extreme viewpoint changes, or unfamiliar sensor modalities. Across the benchmarks and evaluation protocols reported in the AnyLoc paper, this zero-shot pipeline delivered notable relative gains:
+The AnyLoc pipeline has three steps:
 
-- **Day-night changes**: Recall@1 up to 5–21 percentage points higher than tested MixVPR- and CosPlace-family baselines
-- **Seasonal changes**: 8–9 percentage points higher in reported cases
-- **Opposite viewpoint (180 degrees)**: 39–49 percentage points higher in reported cases
-- **Unstructured environments (underwater and subterranean)**: up to roughly 4x the tested baseline
-- **Compact compression**: PCA whitening from 49K down to 512 dimensions is also evaluated, though the resulting recall shift varies by dataset
+1. **DINOv2 Feature Extraction**: Extract the attention module's value facet from layer 31 of DINOv2 ViT-G/14 as **dense patch features**. Preserving per-patch spatial features rather than collapsing an image into a single global CLS token is central to the design, and the authors report that dense features performed better on average across their evaluated datasets. However, the optimal layer, facet, and performance gap vary by backbone and dataset.
+2. **VLAD Aggregation**: Cluster the extracted patch features with k-means to build a visual vocabulary, then form a global descriptor using unsupervised hard-assignment VLAD.
+3. **Domain-Specific Vocabularies**: Projecting patch-derived descriptors with PCA revealed clear clusters across environment types (Urban, Indoor, Aerial, SubT, Degraded, and Underwater). AnyLoc therefore builds a separate visual vocabulary per domain rather than a single global one, so deploying into a new domain requires verifying which vocabulary fits best.
 
-The script below sketches the conceptual AnyLoc pipeline from patch extraction through VLAD aggregation and PCA whitening:
+The underlying [DINOv2 (Oquab et al., 2023)](https://arxiv.org/abs/2304.07193) encoder was self-supervised on 142 million curated images (LVD-142M). Although these features held up well across varied benchmarks without ever seeing place recognition labels, they can still confuse locations under repetitive building facades, extreme viewpoint shifts, or unfamiliar sensor domains outside the training distribution.
+
+On the authors' selected benchmarks, AnyLoc reported the following Recall@1 improvements over specialized VPR baselines (MixVPR and CosPlace):
+- Day-night changes: 5% / 11%
+- Seasonal changes: 9% / 8%
+- Long-term revisits (e.g., 1-year and 5-year gaps): 21% / 28%
+- Opposing viewpoints: 21% / 30%
+- Extreme viewpoint shifts (90° and 180°): 39% / 49%
+- Overall including unstructured environments: up to 4× over existing baselines
+
+Robustness is also preserved when compressing the high-dimensional VLAD vector for deployment: the paper reports that reducing 49K dimensions down to 512 dimensions via PCA-whitening maintained comparable performance. The script below sketches this workflow conceptually; note that `get_intermediate_layers` is a simplified stand-in that returns block output tokens, whereas extracting the value facet from a specific attention layer requires registering a PyTorch forward hook.
 
 ```python
 import numpy as np
@@ -329,41 +360,54 @@ def anyloc_pipeline(images, dino_model, n_clusters=64, desc_dim=512):
 
 ### 9.2.5 EigenPlaces
 
-**[EigenPlaces (Berton et al., 2023)](https://arxiv.org/abs/2308.10832)** builds on [CosPlace (Berton et al., 2022)](https://arxiv.org/abs/2204.02287) to make learned descriptors invariant across large viewpoint changes. Where CosPlace replaced triplet hard-negative mining with classification-based training, EigenPlaces structures those classes geometrically by running PCA on the training camera positions within each place cell rather than on the descriptor space. The first principal component generally follows the road direction, so EigenPlaces defines classes from multiple viewpoints aimed at focal points perpendicular to that axis (looking toward roadside facades), supplemented by a frontal class aimed along the road axis for forward-facing datasets.
+Another line of learned VPR is **[CosPlace (Berton et al., 2022)](https://arxiv.org/abs/2204.02287)** and its successor **[EigenPlaces (Berton et al., 2023)](https://arxiv.org/abs/2308.10832)**. Rather than relying on costly triplet loss and hard-negative mining on large datasets, CosPlace simplifies training into a classification problem over grid-based place cells.
+
+Building on this design, EigenPlaces structures its training classes geometrically to make learned descriptors invariant across large viewpoint changes. It runs PCA on the training camera positions within each place cell, instead of in descriptor space, to find a first principal component that generally follows the road direction. It then defines classes from multiple viewpoints aimed at focal points perpendicular to that axis (looking toward roadside facades). For forward-facing datasets, it also adds a frontal class aimed along the road axis.
 
 ### 9.2.6 Expanding the Use of Foundation Models
 
-Research since AnyLoc explores several ways to build on foundation models for VPR. **CLIP** supports semantic place queries tied to natural language (such as "city street" or "forest trail"), though in AnyLoc's foundation-model comparison DINOv2 achieved stronger place discrimination under the authors' tested layers, facets, and datasets. **SAM (Segment Anything)** is being investigated for extracting segmentation masks as structural place signatures, while **DINOv2 with learned aggregation** replaces AnyLoc's unsupervised VLAD with trainable heads—SALAD (§9.7.4) casts feature-to-cluster assignment as optimal transport, and SelaVPR (Lu et al., ICLR 2024) adapts the pre-trained backbone directly for VPR.
+Since AnyLoc, several vision and multimodal foundation models have been adopted for VPR:
+
+- **CLIP**: Jointly trained on text and images in a shared embedding space, CLIP enables semantic place retrieval from natural-language descriptions such as "city street" or "forest trail." However, in AnyLoc's comparison across foundation models under the authors' tested configurations and datasets, DINOv2 features achieved stronger place discrimination.
+- **SAM (Segment Anything)**: [SegVLAD (Garg et al., ECCV 2024)](https://arxiv.org/abs/2409.18049) decomposes images into semantic segments with SAM and groups neighboring segments into SuperSegments. It then applies DINOv2 features and VLAD to each SuperSegment so places are matched at the region level rather than over the whole image.
+- **DINOv2 + Learned Aggregation**: Rather than feeding pre-trained features into unsupervised VLAD, a growing line of work lightly trains only the aggregation head for VPR. SALAD (§9.7.4), discussed later, reformulates NetVLAD assignment as optimal transport. SelaVPR (Lu et al., ICLR 2024) adapts pre-trained models directly to the VPR task to improve accuracy.
 
 ### 9.2.7 SeqSLAM and Sequence Matching
 
-When single images look indistinguishable—such as identical blocks along a suburban street—sequential context often remains unique (for instance, left turn followed by park and crosswalk). **[SeqSLAM (Milford & Wyeth, 2012)](https://doi.org/10.1109/ICRA.2012.6224623)** matches **image sequences** rather than single frames by reducing each frame to a compact low-resolution representation, forming a similarity matrix between query and database trajectories, and searching for optimal diagonal paths across constrained vehicle speeds:
+Even with expressive descriptors, single images remain indistinguishable in some settings, such as identical suburban blocks or corridors, or across severe day-night transitions. **[SeqSLAM (Milford & Wyeth, 2012)](https://doi.org/10.1109/ICRA.2012.6224623)** overcomes this limitation using the ordering of **continuous image sequences** rather than isolated frames.
+
+Although a single view can be ambiguous, a sequence such as "left turn → park → crosswalk" is distinctive. SeqSLAM first reduces each frame to a simple low-dimensional vector (such as normalized low-resolution patches) and builds a pairwise distance matrix between the query sequence and the database. It then searches this matrix for diagonal paths with the smallest cumulative cost within velocity-constrained slope limits:
 
 $$
 S_{\text{seq}}(q_s, d_s) = \min_{\text{path}} \sum_{i=0}^{L-1} d(\mathbf{f}(q_{s+i}), \mathbf{f}(d_{s+\delta(i)}))
 $$
 
-Here $L$ is the sequence length and $\delta(i)$ parameterizes the path step to accommodate velocity variations. Because temporal ordering persists even across day-to-night and summer-to-winter appearance shifts, sequence matching remains effective under severe visual change, and later work such as SeqNet (Garg et al., 2021) extends this formulation into a learned pipeline.
+Here $L$ is the sequence length and $\delta(i)$ parameterizes the path offset to absorb speed differences between runs. Because the ordering of visited places remains unchanged even when day turns to night or summer turns to winter, SeqSLAM achieves strong robustness. Later work, SeqNet (Garg & Milford, RA-L 2021), extends this idea by encoding an entire sequence into a single learned descriptor.
 
 ---
 
 ## 9.3 LiDAR Place Recognition
 
-While visual place recognition struggles across day-night illumination shifts, 3D LiDAR point clouds capture direct scene geometry unaffected by ambient lighting—though they remain sensitive to seasonal foliage changes and large viewpoint offsets.
+While camera-based place recognition offers rich appearance cues, its performance degrades sharply in darkness or severe backlighting. By contrast, 3D LiDAR emits its own laser pulses to measure 3D geometry directly and is largely unaffected by ambient lighting. However, it still faces challenges when seasonal foliage changes vegetation volume or when viewpoint and occlusion patterns shift significantly.
 
 ### 9.3.1 Handcrafted Method: Scan Context
 
-**[Scan Context (Kim & Kim, 2018)](https://doi.org/10.1109/IROS.2018.8593953)** compresses a 3D LiDAR sweep into a **global matrix descriptor that preserves spatial layout directly** without quantizing features into a histogram or requiring learned weights. Because it needs no training, Scan Context serves as the loop-detection module in several LiDAR SLAM systems—note, however, that the public LIO-SAM repository defaults to radius search with ICP verification, while Scan Context integration is maintained in separate forks such as SC-LIO-SAM.
+Among non-learned methods, **[Scan Context (Kim & Kim, 2018)](https://doi.org/10.1109/IROS.2018.8593953)** is widely used in practical LiDAR SLAM systems. It compresses a complex 3D point cloud into a single 2D matrix that preserves spatial layout as a global descriptor and integrates into LiDAR SLAM pipelines without training. Note that the public LIO-SAM repository defaults to radius search with ICP verification, while Scan Context integration is distributed in separate repositories such as SC-LIO-SAM.
 
-To construct the descriptor, Scan Context partitions the horizontal plane around the sensor into $N_s$ azimuthal sectors and $N_r$ radial rings, forming an $N_s \times N_r$ polar grid (commonly 60×20). Rather than averaging point elevations, each cell records the **maximum height** among points falling into that bin, forming $\mathbf{SC} \in \mathbb{R}^{N_s \times N_r}$:
+Constructing the Scan Context matrix takes three steps:
+
+1. **Polar Grid Partitioning**: Divide the sensor-centered 2D horizontal plane into $N_s$ azimuthal sectors and $N_r$ radial rings to form an $N_s \times N_r$ polar grid (the original paper uses $60 \times 20$).
+2. **Maximum Height Encoding**: Record the maximum $z$-coordinate of points falling into each grid bin as its representative value, preserving the silhouette of tall permanent structures such as building facades, trees, and utility poles:
 
 $$
 \mathbf{SC}(i, j) = \max_{p \in \text{bin}(i,j)} z(p)
 $$
 
-Taking the maximum height preserves tall protruding structures such as building facades, trees, and utility poles far better than mean elevation. Because the polar grid is centered on the sensor, revisiting the same position with a different heading merely **circularly shifts** the matrix rows along the sector axis, enabling rotation-invariant matching via row-shift search. Real reverse-direction traverses also introduce lateral lane offsets and altered occlusions, which a pure row shift cannot absorb; the original paper therefore augments stored scans via root shifting.
+3. **Sensor-Centered (Egocentric) Representation**: Because the grid is defined in the sensor frame, revisiting the same place with a different heading (yaw) circularly shifts the matrix along the sector axis. Comparing two scans therefore involves shifting the sector axis step by step to find the best rotational alignment. When revisiting in the opposite direction, however, yaw rotation is accompanied by a lateral lane offset and altered occlusions; the original paper handles this with root shifting augmentation.
 
-Comparing full matrices exhaustively against every past scan is slow, so retrieval proceeds in two stages. First, averaging each ring column along the sector axis produces a rotation-invariant **Ring Key** $\mathbf{k}_r = [\bar{h}_1, \bar{h}_2, \ldots, \bar{h}_{N_r}]$, which narrows candidates quickly in a kd-tree. Next, a rotation-variant **Sector Key**—aggregating along the ring axis per sector—estimates an initial yaw alignment so that full cosine-distance scoring need only test shifts near that offset (the formulation and code below sweep all shifts for clarity):
+Exhaustively rotating and comparing every Scan Context matrix slows down retrieval as the database grows. Search therefore runs in two stages (Ring Key → Sector Key). First, averaging along the sector axis for each ring (column) produces an $N_r$-dimensional vector $\mathbf{k}_r = [\bar{h}_1, \bar{h}_2, \ldots, \bar{h}_{N_r}]$, called the **Ring Key**. Because sector averaging makes the Ring Key invariant to robot yaw, a kd-tree quickly filters out promising candidates.
+
+Next, matching **Sector Keys** (ring-axis averages per sector) estimates a coarse rotational shift, and full per-sector cosine-distance scoring evaluates only shifts around that offset. To illustrate the full definition clearly, the equation and code below sweep all sectors:
 
 $$
 d(\mathbf{SC}_q, \mathbf{SC}_d) = \min_{s \in [0, N_s)} \frac{1}{N_s}\sum_{i=1}^{N_s}\left(1 - \frac{\mathbf{c}^q_i \cdot \mathbf{c}^d_{i+s}}{\|\mathbf{c}^q_i\|\,\|\mathbf{c}^d_{i+s}\|}\right)
@@ -458,106 +502,134 @@ Building on this design, **[Scan Context++](https://arxiv.org/abs/2109.13494)** 
 
 ### 9.3.2 M2DP and ESF
 
-Before Scan Context, handcrafted 3D descriptors emphasized compactness or strict rotation invariance over explicit spatial grids. **M2DP (He et al., 2016)** projects a point cloud onto multiple 2D planes and compresses the resulting point-density distributions via SVD into a 192-dimensional rotation-invariant descriptor. **ESF (Ensemble of Shape Functions)** instead aggregates histograms of pairwise point distances, angles, and triangle area ratios. Although neither preserves 3D layout as explicitly as Scan Context, both offer compact or rotation-invariant signatures.
+Before Scan Context, several handcrafted 3D global descriptors were proposed:
+
+- **M2DP (He et al., 2016)** projects a point cloud onto multiple 2D planes at different orientations to build point-density signature matrices, then compresses them via singular value decomposition (SVD) into a 192-dimensional descriptor.
+- **ESF (Ensemble of Shape Functions)** summarizes 3D shape using histograms of distance, angle, and area-ratio distributions among randomly sampled points.
+
+Compared with Scan Context, both preserve less relative spatial layout, but they build rotation invariance directly into a short descriptor vector for low comparison cost.
 
 ### 9.3.3 Learning-based: PointNetVLAD
 
-**[PointNetVLAD (Uy & Lee, 2018)](https://arxiv.org/abs/1804.03492)** brought end-to-end learning to 3D point-cloud retrieval by pairing a PointNet feature extractor with a NetVLAD aggregation layer trained under lazy triplet and quadruplet losses:
+Following NetVLAD's success with cameras, **[PointNetVLAD (Uy & Lee, 2018)](https://arxiv.org/abs/1804.03492)** brought end-to-end learning to 3D point clouds by combining a PointNet backbone for per-point features with a NetVLAD layer for global descriptor aggregation. Training uses lazy triplet and lazy quadruplet losses that tighten the margin between the hardest positive ($p^+$) and the hardest negative ($p^-$):
 
 $$
 \mathcal{L} = \max(0, m + \max_{p^+} d(q, p^+) - \min_{p^-} d(q, p^-))
 $$
 
-Because PointNet processes points largely independently before global pooling, however, it struggles to model fine local neighborhood geometry and scales poorly to dense outdoor scans.
+Because PointNet processes each point independently before global pooling, however, it has limited ability to capture fine local geometric structure among neighboring points.
 
 ### 9.3.4 MinkLoc3D
 
-**[MinkLoc3D (Komorowski, 2021)](https://arxiv.org/abs/2011.04530)** ([code](https://github.com/jac99/MinkLoc3D)) overcomes PointNet's lack of local neighborhood modeling by replacing it with a **Minkowski Convolutional Neural Network**. Sparse 3D convolutions capture multi-scale local geometry efficiently across occupied voxels, and Generalized Mean (GeM) pooling aggregates those features into a compact global descriptor.
+To address PointNet's inability to model local neighborhood geometry, **[MinkLoc3D (Komorowski, 2021)](https://arxiv.org/abs/2011.04530)** ([code](https://github.com/jac99/MinkLoc3D)) converts point clouds into a sparse voxel grid and applies sparse 3D convolutions via the Minkowski Engine. This builds dense geometric context across neighboring 3D regions, followed by lightweight Generalized Mean (GeM) pooling instead of VLAD to produce the global descriptor.
 
 ### 9.3.5 OverlapTransformer: Range-Image-Based
 
-Rather than operating on irregular 3D voxels or point sets, **[OverlapTransformer (Ma et al., 2022)](https://arxiv.org/abs/2203.03397)** projects each rotating LiDAR scan onto a structured 2D **range image** of size $(h, w)$, where $h$ equals the laser beam count, $w$ reflects horizontal angular resolution, and each pixel stores measured range.
+Instead of 3D sparse convolutions, another line of work unfolds LiDAR's physical acquisition geometry into 2D images for faster inference. **[OverlapTransformer (Ma et al., 2022)](https://arxiv.org/abs/2203.03397)** converts a rotating LiDAR scan into a 2D **range image** of size $(h, w)$, where $h$ is the laser beam count and $w$ is horizontal angular resolution. A lightweight CNN extracts local feature maps, a Transformer encoder captures global context across azimuth columns, and a NetVLAD layer aggregates them into a global descriptor. In the paper (RA-L/IROS 2022), the authors report extracting yaw-invariant descriptors within 2 ms per frame.
 
-A lightweight CNN extracts local range-image features, a Transformer encoder captures global structural context across columns, and a NetVLAD head aggregates the sequence into a global descriptor for fast inference. Its predecessor **[OverlapNet](https://github.com/PRBonn/OverlapNet)** similarly operates on range images, directly predicting scan overlap and relative yaw between scan pairs.
+Earlier work from the same group, **[OverlapNet](https://github.com/PRBonn/OverlapNet)**, also takes range images as input to predict both scan overlap and relative yaw angle between scan pairs.
 
 ### 9.3.6 BEV-Based Methods
 
-A parallel line of work projects 3D scans into a 2D Bird's Eye View (BEV) plane so standard 2D image retrieval architectures can process point clouds directly—for example, **BEVPlace**, which extracts NetVLAD descriptors from BEV projection images.
+Whereas range images follow cylindrical sensor projection, another approach projects 3D point clouds orthogonally from above into a 2D Bird's Eye View (BEV) image so standard 2D image retrieval techniques can be applied directly. For example, **BEVPlace** converts point clouds into BEV images and extracts NetVLAD-style global descriptors to compare road and building layouts.
 
 ---
 
 ## 9.4 Cross-Modal Place Recognition
 
+Sections 9.2 and 9.3 assumed that the sensor used to build the map matches the sensor used for localization. In practical robot deployments, however, the sensor configurations at mapping time and query time often differ.
+
 ### 9.4.1 Why Cross-Modal PR Is Needed
 
-In heterogeneous fleets and multi-stage mapping pipelines, **the sensor creating the map often differs from the sensor localizing against it**—for instance, a camera-only delivery robot or UAV localizing against a high-definition map previously built by a LiDAR-equipped vehicle, or cross-vehicle retrieval between a LiDAR+Camera car and a vision-only platform. Bridging those deployments requires **cross-modal place recognition** between LiDAR point clouds and camera images.
+Single-modality retrieval cannot solve scenarios such as the following:
+- A low-cost camera-only robot or vehicle localizing against a high-precision map previously built by a high-end LiDAR
+- An autonomous car equipped with LiDAR+Camera and a camera-only delivery robot verifying that they share the same location
+- An aerial camera drone relocalizing inside a ground vehicle's LiDAR map
+
+Bridging observations from different sensors into a shared location is the task of **cross-modal place recognition**.
 
 ### 9.4.2 Domain Gap in Cross-Modal PR
 
-Matching across sensing modalities is difficult because LiDAR sweeps and camera frames represent physical scenes in fundamentally different ways:
+Cross-modal PR is challenging because LiDAR point clouds and camera images differ fundamentally in both physical information and data structure:
 
 | Property | LiDAR point cloud | Camera image |
 |------|---------------------|-------------|
 | Data structure | Unstructured 3D point set | Structured 2D grid |
 | Information | Geometry | Appearance |
-| Illumination dependence | None | Very high |
+| Illumination dependence | Low | Very high |
 | Texture | None | Rich |
 | Density | Point spacing grows with range (density per unit surface area falls with the square of range and also depends on incidence angle) | Uniform in the image plane |
 
-This structural discrepancy—the **domain gap**—pushes descriptors of the same physical place far apart whenever they originate from different sensors.
+This mismatch in representation and sensing properties, known as the **domain gap**, pushes descriptors from a LiDAR encoder and a camera encoder apart even when observing the exact same place.
 
 ### 9.4.3 (LC)²: LiDAR-Camera Cross-Modal PR
 
-**[(LC)² (Lee et al., 2023)](https://arxiv.org/abs/2304.08660)** bridges this domain gap by mapping LiDAR scans and camera images into a **shared embedding space**. First, both inputs are brought into a common range-image representation: LiDAR sweeps project directly to range images, while camera frames convert into disparity/depth images. Modality-specific encoders process each representation and train under a **contrastive loss** that pulls matching LiDAR-camera pairs together while pushing mismatched pairs apart beyond margin:
+**[(LC)² (Lee et al., RA-L 2023)](https://arxiv.org/abs/2304.08660)** avoids forcing raw 2D RGB images and 3D point clouds directly into one space, instead aligning both modalities through an intermediate **2.5D depth image** representation. LiDAR scans are converted into range images and stereo or monocular camera images into disparity images so both pass through modality-specific encoders as 2.5D geometric inputs.
+
+Training proceeds in two stages. In Stage 1, both encoders are trained from scratch using an overlap-weighted contrastive loss so LiDAR depth and camera disparity representations from the same place converge in embedding space. In Stage 2, the pooling layer is replaced with NetVLAD and the network is fine-tuned with a triplet margin loss to sharpen retrieval discrimination. The resulting matches feed directly into the pose graph as loop factors. The equation below omits the overlap-weight term from Stage 1's contrastive loss to show the underlying structure:
 
 $$
 \mathcal{L}_{\text{contrastive}} = \sum_{(l, c) \in \mathcal{P}^+} \| \mathbf{f}_L(l) - \mathbf{f}_C(c) \|^2 + \sum_{(l, c) \in \mathcal{P}^-} \max(0, m - \| \mathbf{f}_L(l) - \mathbf{f}_C(c) \|)^2
 $$
 
-Here $\mathbf{f}_L$ is the LiDAR encoder, $\mathbf{f}_C$ is the camera encoder, and $\mathcal{P}^+$ and $\mathcal{P}^-$ denote positive and negative cross-modal pairs.
+Here $\mathbf{f}_L$ is the LiDAR encoder, $\mathbf{f}_C$ is the camera encoder, and $\mathcal{P}^+$ and $\mathcal{P}^-$ denote positive and negative cross-modal pairs from matching and distinct locations.
 
 ### 9.4.4 ModaLink
 
-**ModaLink** (Xie et al., IROS 2024) offers another cross-modal retrieval framework aimed specifically at querying LiDAR point-cloud maps from RGB camera images; sensor combinations incorporating radar fall outside its scope.
+In contrast to (LC)²'s intermediate depth conversion, **[ModaLink (Xie et al., IROS 2024)](https://arxiv.org/abs/2403.18762)** focuses on fast, lightweight direct retrieval of large-scale LiDAR point-cloud databases from camera images.
 
 ### 9.4.5 Modality-Agnostic Descriptor Approach
 
-More broadly, **modality-agnostic descriptors** seek a single embedding invariant to which sensor observed the scene, pursuing three main strategies: **knowledge distillation** transfers representations from a multi-sensor teacher (such as LiDAR+Camera) into a single-modality student; **canonical representations** project every sensor stream into a shared geometric or semantic layout such as BEV before encoding; and **foundation-model alignment** investigates whether features extracted by models like DINOv2 from camera images align naturally with features extracted from rendered LiDAR views.
+Beyond pairing specific sensor combinations directly, a more general goal is to construct **modality-agnostic descriptors** that produce the same vector for a given place regardless of which sensor observed it. Research along this line follows three main directions:
+
+- **Knowledge Distillation**: A multimodal descriptor (such as LiDAR+Camera) serves as a teacher, distilling its embedding space into a lightweight student network that uses only a camera or only LiDAR.
+- **Canonical Representation**: Observations from any sensor are converted into a shared canonical layout, such as a BEV grid or semantic layout, before comparison.
+- **Foundation-Model-Based**: [DXPR (Han et al., arXiv 2026)](https://arxiv.org/abs/2609.09005) converts both camera images and LiDAR scans into depth images and shares a single vision foundation model backbone to learn a common global descriptor for both sensors.
 
 ---
 
 ## 9.5 Multi-Session & Long-Term Place Recognition
 
+Even after aligning sensor modalities, time remains a variable: a single day or a change of seasons can make the same place look entirely different.
+
 ### 9.5.1 Challenges of Long-Term VPR
 
-Across repeated missions over days, months, or years, a single physical location can look dramatically different. Diurnal lighting cycles (day versus night), seasonal transitions (summer foliage versus snow cover), weather (clear skies versus dense fog), and physical modifications (construction, demolition, roadwork) all shift appearance descriptors and degrade retrieval recall.
+During long-term robot operation, a location's appearance changes continuously. Day-to-night transitions invert scene contrast through shadows and artificial lighting, while leafy summer street trees become bare branches or snow-covered contours in winter. Visibility shifts between clear skies and fog, alongside permanent structural changes such as construction, demolition, and roadwork, push descriptors of the same place apart and degrade retrieval recall.
 
 ### 9.5.2 Strategies for Seasonal/Time-of-Day/Weather Changes
 
-Robust long-term pipelines generally combine four complementary defenses against appearance shift:
+Four main strategies help mitigate appearance drift over time and weather:
 
-1. **Multi-condition data augmentation**: Training descriptors on repeat traverses under varied lighting and weather, exemplified by NetVLAD's use of Google Street View Time Machine imagery.
-2. **Domain-invariant representations**: Encoding cues less tied to raw illumination, such as semantic segmentation layouts (buildings, roads, sky)—though when severe night or backlighting degrades the segmenter itself, the derived layout degrades along with it.
-3. **Foundation-model features**: Leveraging self-supervised backbones such as DINOv2, whose augmentation-invariant training gives AnyLoc-style descriptors strong tolerance to seasonal and lighting change.
-4. **Sequence matching**: Following SeqSLAM, matching short trajectory windows rather than isolated frames so temporal structure persists even when per-frame appearance shifts sharply.
+- **Multi-condition training data**: Train descriptors on images of the same places captured across varied times of day and weather conditions, as NetVLAD did with multi-year Google Street View Time Machine imagery.
+- **Domain-invariant features**: Extract structural cues less sensitive to lighting. Semantic segmentation maps capturing the layout of buildings, roads, and sky are relatively robust to illumination shifts, though in severe night or backlighting where the segmenter itself fails, the label map degrades as well.
+- **Foundation-model features**: As shown in AnyLoc (§9.2.4), large-scale self-supervised DINOv2 features preserve higher recall across day-night and seasonal changes than earlier specialized VPR models.
+- **Sequence matching**: Even when single-frame visual similarity drops, matching sequences of consecutive frames as in SeqSLAM absorbs frame-level appearance swings.
 
 ### 9.5.3 Map Update Strategies
 
-Descriptor robustness alone is not enough when environments physically evolve over months of operation; the database itself must adapt. **Experience-based maps** retain multiple historical observations per location and query against the experience closest to current conditions, trading steady storage growth for recall. **Adaptive descriptors** instead update stored embeddings incrementally—for instance via an exponential moving average—as new traverses arrive, while **change detection** flags structural edits such as demolished buildings so stale regions can be invalidated and rebuilt.
+Because the environment itself changes physically, a map cannot be built once and frozen; long-term systems update their place databases as revisits arrive:
+
+- **Experience-based maps**: Store multiple observations of the same place across different times of day and seasons rather than discarding older ones, querying against the past experience closest to current conditions. This handles condition shifts well, though map storage and search scope grow over long deployments.
+- **Adaptive descriptors**: Blend newly verified observations incrementally into existing descriptors, for example via an exponential moving average, to track current appearance.
+- **Change detection**: When permanent structural changes such as building demolition are detected, invalidate stale map entries in that area and rebuild them.
 
 ### 9.5.4 Lifelong Place Recognition
 
-Sustaining place recognition across a robot's entire operational lifetime remains an open research frontier. A lifelong system must bound memory consumption as traverses accumulate, absorb ongoing environmental change, forget obsolete appearance safely, and incorporate newly explored spaces without catastrophic forgetting—connecting place retrieval directly to continual and incremental learning.
+For a robot to remember places across its operational lifetime in a city or campus without memory and search latency growing unboundedly, it must compress and curate stored information. Systems must gracefully forget outdated observations while absorbing new environmental changes without catastrophically forgetting prior knowledge, connecting place recognition directly to continual and incremental learning.
 
 ---
 
 ## 9.6 Geometric Verification & Re-ranking
 
-Global descriptor similarity alone cannot rule out perceptual aliasing across repetitive corridors, intersections, or facades. Before a candidate enters the SLAM pose graph, **geometric verification** checks whether the two observations support a consistent 3D rigid transformation, filtering out false positives that could otherwise warp the map.
+Global descriptor retrieval serves only as a fast first-stage filter for visually or geometrically similar candidates. Along repetitive tree-lined roads or similar office corridors, distinct places frequently produce close descriptors, a failure known as perceptual aliasing. Before inserting a loop constraint into the pose graph, local features or 3D point clouds must be registered directly to verify geometric consistency.
 
 ### 9.6.1 PnP + RANSAC (Visual)
 
-For camera-based candidates, verification begins with local feature matching (such as SuperPoint+LightGlue or ORB with brute-force matching) between query and candidate images. Lifting those 2D-2D correspondences onto the candidate's associated 3D map points produces 2D-3D pairs for **Perspective-n-Point (PnP)** pose estimation inside a **RANSAC** loop that rejects outlier matches. When the 3D points reside in the global map frame, PnP recovers the query camera's map-frame pose directly, so the relative pose to the candidate follows by composing with the candidate's known pose. The function below implements this PnP+RANSAC check:
+Camera-based candidates undergo three steps of geometric verification:
+
+1. **Local Feature Matching**: Match local features between the query and candidate images using methods such as SuperPoint+LightGlue or ORB with brute-force matching.
+2. **2D-3D PnP Pose Estimation**: Pair 3D map points linked to the candidate's keypoints with the query's 2D keypoints to form 2D-3D correspondences, then solve **Perspective-n-Point (PnP)** to estimate the camera pose. When the 3D points lie in the global map frame, PnP returns the query camera's map-frame pose directly, so the relative pose to the candidate is obtained by composing it with the candidate keyframe's known pose.
+3. **RANSAC Inlier Check**: Run this estimation inside a **RANSAC** loop to filter out outlier correspondences, accepting a true loop only when the surviving inlier count exceeds a threshold.
 
 ```python
 import numpy as np
@@ -604,7 +676,11 @@ def geometric_verification_visual(query_keypoints, db_keypoints_3d,
 
 ### 9.6.2 3D-3D Registration (LiDAR)
 
-For LiDAR candidates, verification shifts to 3D-3D point cloud registration: extracting local 3D descriptors (such as FPFH, FCGF, or learned transformers), estimating an initial rigid transform, and refining alignment coarse-to-fine with ICP. Learned correspondence models such as GeoTransformer (Qin et al., 2022) encode pairwise distances and triplet angles to perform local-to-global registration without an external RANSAC loop, reporting higher recall on low-overlap benchmarks such as 3DLoMatch and large runtime reductions relative to the compared registration stages (the widely cited 100× speedup reflects its specific implementation, hardware, and baseline stage). For classical pipelines without learned correspondences, the function below pairs FPFH feature matching and RANSAC with point-to-plane ICP refinement:
+For LiDAR candidates, verification measures rigid-body alignment quality directly in 3D space rather than via 2D projection:
+
+1. **3D-3D Correspondence Search**: Find 3D-3D correspondences between the two point clouds using methods such as FPFH, FCGF, or GeoTransformer.
+2. **Initial Relative Transform Estimation**: Estimate an initial relative transformation with **RANSAC**, or solve it directly from correspondence confidence without RANSAC as in GeoTransformer (§5.8.5), which finds reliable correspondences even when scan overlap is narrow.
+3. **ICP Refinement and Verification**: Refine this initial transform coarse-to-fine with **ICP**, and accept or reject the candidate based on the fraction of points aligned within a distance threshold (`fitness`):
 
 ```python
 def geometric_verification_lidar(query_cloud, db_cloud, 
@@ -655,34 +731,38 @@ def geometric_verification_lidar(query_cloud, db_cloud,
 
 ### 9.6.3 Spatial Re-ranking
 
-Geometric evidence can also re-rank an initial descriptor candidate list before final acceptance. When trajectory drift remains small, a **spatial proximity prior** favors candidates near the current pose estimate. After local feature matching, **inlier-count re-ranking** promotes candidates supported by stronger geometric consensus. Finally, a **pose consistency check** compares the recovered relative transform against accumulated odometry using Mahalanobis distance under the odometry covariance rather than raw Euclidean discrepancy—since genuine long-loop closures naturally exhibit large accumulated drift, rejecting on raw error magnitude would discard the very loops that fix the most drift.
+Running full geometric verification on every candidate is expensive, so systems often re-rank the descriptor candidate list using spatial and geometric cues first:
+
+- **Spatial proximity prior**: Candidates near the robot's current SLAM pose estimate receive higher priority, though this is valid only while odometry drift remains small.
+- **Inlier-count re-ranking**: Candidates with more surviving inliers after initial feature matching or lightweight geometric estimation are ranked higher.
+- **Pose consistency check**: The relative pose obtained from registration is compared against accumulated odometry. Using Mahalanobis distance normalized by the odometry covariance rather than Euclidean distance is essential, because genuine long loops naturally accumulate drift proportional to loop length; ignoring uncertainty magnitude would discard the very long-loop candidates needed most.
 
 ---
 
-## 9.7 Recent Developments
+## 9.7 Foundation-Model, Semantic, and 4D Radar Place Recognition
 
-### 9.7.1 The Rise of Foundation-Model-Based PR
+Recent place recognition research moves beyond raw pixel and point descriptors to draw on the representational power of general-purpose foundation models, semantic scene layout, and all-weather radar sensors.
 
-Visual place recognition now spans both domain-trained descriptors and zero-shot foundation-model pipelines, with AnyLoc demonstrating competitive recall across diverse datasets without VPR-specific labels. Current efforts push in two directions: compressing massive backbones such as ViT-G/14 (over 1B parameters) down to embedded-friendly ViT-S or ViT-B models paired with lightweight domain adaptation, and exploiting foundation models' dense patch correspondences directly for geometric re-ranking and relative pose estimation.
+### 9.7.1 Foundation-Model-Based PR
+
+Current VPR research pursues both domain-specific fine-tuning and zero-shot reuse of foundation models as in AnyLoc. AnyLoc relies on DINOv2 ViT-g, which has 1.1 billion parameters and is too heavy for real-time execution on embedded robot hardware, so practical work favors lighter backbones and partial fine-tuning. For instance, SALAD (§9.7.4) improves performance by fine-tuning only the last four blocks of the much smaller DINOv2 ViT-B. EffoVPR (§9.7.4), by contrast, uses internal self-attention features of foundation models for re-ranking without extra training.
 
 ### 9.7.2 Semantic Place Recognition
 
-**Semantic place recognition** abstracts away raw pixel appearance in favor of object-level spatial structure—encoding a scene such as "the large tree beside the red building" via segmented layout graphs, object-detection scene graphs, or CLIP-based language queries. Because semantic labels persist across seasonal foliage changes and moderate illumination shifts, the representation offers natural invariance, though it remains bounded by upstream segmentation accuracy and struggles to separate structurally repetitive neighborhoods.
+Rather than relying on pixel intensities or local point distributions, semantic place recognition describes locations by objects and their spatial layout, such as "a large tree beside a red building." Approaches compare the spatial arrangement of semantic segmentation maps, build scene graphs from object detections, or retrieve places from natural-language queries with CLIP. Because semantic labels such as "tree" remain unchanged even when leaf color shifts, these representations resist seasonal and lighting changes. However, segmentation errors directly corrupt the place signature, and visually repetitive neighborhoods with similar layouts remain hard to separate.
 
 ### 9.7.3 4D Radar Place Recognition
 
-As 4D imaging radar gains adoption for all-weather autonomy, radar place recognition is emerging along three fronts: Scan Context variants adapted to sparse radar point clouds, CNN global descriptors trained on Range-Doppler spectra, and radar-camera cross-modal retrieval. Although coarse angular resolution still makes fine place discrimination harder than with LiDAR or cameras, radar PR provides a valuable fallback in rain, snow, and fog as sensor resolution continues to improve.
+As 4D imaging radar with elevation resolution becomes more common, radar place recognition has gained traction. Methods encode 4D radar point clouds into Scan Context variants, extract global descriptors from range-Doppler images with CNNs, or perform cross-modal retrieval between radar and cameras. Radar offers a fallback when rain, snow, or fog degrades both cameras and LiDAR simultaneously, though sparse point clouds and coarse angular resolution still limit fine geometric discrimination.
 
-### 9.7.4 Recent Research (2024-2025)
+### 9.7.4 Recent Research (2024–2025)
 
-Recent descriptors combine DINOv2 backbones with sharper aggregation and tighter dimensionality budgets:
-
-- **[SALAD (Izquierdo & Civera, 2024)](https://arxiv.org/abs/2311.15937)** reformulates NetVLAD's feature-to-cluster assignment as an **optimal transport** problem solved via Sinkhorn iterations atop a fine-tuned DINOv2 backbone, outperforming NetVLAD and CosPlace on its evaluated VPR benchmarks.
-- **[EffoVPR (Taha et al., 2024)](https://arxiv.org/abs/2405.18065)** targets compact deployment of foundation-model features such as DINOv2, evaluating 128-dimensional descriptors to map the trade-off between retrieval recall and storage or query cost.
+- **[SALAD (Izquierdo & Civera, 2024)](https://arxiv.org/abs/2311.15937)**: Reformulates NetVLAD's soft assignment as an optimal transport problem and introduces a "dustbin" cluster to discard uninformative features such as sky and road surfaces. The paper (CVPR 2024) reports that this single-stage model, built on a fine-tuned DINOv2 backbone, outperforms both earlier single-stage methods and two-stage methods with geometric re-ranking on public VPR benchmarks.
+- **[EffoVPR (Tzachor et al., ICLR 2025)](https://arxiv.org/abs/2405.18065)**: Uses internal features from self-attention layers of foundation models such as DINOv2 directly for re-ranking without additional training. According to the paper, global features pooled from internal ViT layers maintain strong retrieval accuracy even when compressed to 128 dimensions.
 
 ### 9.7.5 Technical Lineage Summary
 
-Tracing the major visual, LiDAR, and cross-modal place recognition milestones together highlights how quantization gave way to residual learning, sparse 3D/range representations, and foundation-model embeddings:
+Tracing the visual, LiDAR, and cross-modal place recognition lineages together shows how each generation overcame the limitations of its predecessor:
 
 ```
 Visual Place Recognition lineage:
@@ -695,7 +775,7 @@ Arandjelović (2016) NetVLAD [triplet, soft-assignment]
     ↓ triplet → classification
 Berton (2022) CosPlace, (2023) EigenPlaces
     ↓ VPR-specific → Foundation Model
-Keetha (2023) AnyLoc [DINOv2 + VLAD, zero-shot]
+Keetha (2024) AnyLoc [DINOv2 + VLAD, zero-shot]
     ↓ assignment optimization + FM fine-tuning
 Izquierdo (2024) SALAD [optimal transport + DINOv2]
 
@@ -710,15 +790,7 @@ Komorowski (2021) MinkLoc3D [sparse conv + GeM]
 Ma (2022) OverlapTransformer [range image + transformer]
 
 Cross-Modal:
-Lee (2023) (LC)² [LiDAR ↔ Camera shared embedding]
+Lee (2023) (LC)² [LiDAR range image ↔ Camera disparity]
 ```
 
----
-
-## Summary
-
-Place recognition retrieves candidate revisits to help bound odometry drift in SLAM. Visual PR evolved from BoW (Video Google) through VLAD and NetVLAD to zero-shot foundation-model pipelines such as AnyLoc and fine-tuned DINOv2 descriptors like SALAD. In parallel, LiDAR PR progressed from handcrafted polar grids (Scan Context) through PointNetVLAD and sparse-convolutional MinkLoc3D to fast range-image architectures like OverlapTransformer.
-
-Extending retrieval across heterogeneous fleets introduces the cross-modal domain gap, motivating shared-embedding training and modality-agnostic representations, while long-term deployments require strategies for illumination, seasonal, and structural change. Geometric verification—via PnP or essential geometry for cameras and ICP-family or learned registration for LiDAR—filters descriptor candidates before graph insertion, though no verification stage eliminates false loop closures under every perceptual ambiguity. Lightweight foundation models, semantic scene graphs, and 4D radar retrieval continue to expand those capabilities.
-
-Once place recognition and geometric verification confirm that the robot has returned to a past keyframe and produce a relative pose estimate, the SLAM backend must register that loop constraint safely, guard against residual outliers, and optimize the trajectory globally. Chapter 10 takes up that loop closure and global optimization pipeline.
+Once place recognition and geometric verification produce a relative pose estimate confirming that the robot has returned to a past keyframe, that constraint must be added to the SLAM graph to correct accumulated trajectory and map drift. Registering loop constraints, defending against false positives, and optimizing the global pose graph follow in Chapter 10 (→ Chapter 10).

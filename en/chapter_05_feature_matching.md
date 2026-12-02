@@ -1,8 +1,6 @@
-# Chapter 5. Feature Matching and Correspondence
+# Ch.5 — Feature Matching and Correspondence
 
-The Kalman filters and factor graphs of Chapter 4 estimate a robot's state from sensor measurements, but they rest on a prior assumption: that the system already knows which observation corresponds to which physical landmark or earlier frame (→ Chapter 4). Answering that **data association** question is the role of feature matching and correspondence search, which bridge raw sensor streams and the odometry, calibration, and mapping pipelines ahead.
-
-> Almost every component of sensor fusion — visual odometry, extrinsic calibration, loop closure, and point cloud registration — rests on **correspondence**. Over the past four decades, the field has progressed from handcrafted local detectors and descriptors to robust geometric filtering, information-theoretic cross-modal alignment, learned keypoint matchers, detector-free dense transformers, and direct 3D-aware inference, with each generation tackling a bottleneck left open by the last.
+State estimators such as Kalman filters and factor graphs (→ Chapter 4) operate on the assumption that **data association** is already solved: the system knows which landmark or prior frame produced each incoming measurement. Real camera images and LiDAR scans carry no landmark IDs, however. Identifying the same physical point across two images, two scans, or heterogeneous sensors comes first, and that task falls to **feature matching** and **correspondence search**. Depending on the sensors and problem setting, correspondence methods span handcrafted geometric detectors and descriptors, information-theoretic cross-modal alignment, learned keypoint and detector-free matchers, and 3D or dense correspondence models.
 
 ---
 
@@ -10,7 +8,7 @@ The Kalman filters and factor graphs of Chapter 4 estimate a robot's state from 
 
 ### 5.1.1 The Problem of Finding "the Same Thing"
 
-At its core, the correspondence problem asks how to identify **the same physical point, region, or structure** across two or more observations. Nearly every stage of a sensor-fusion pipeline relies on getting those associations right:
+At its core, the correspondence problem asks how to identify the same physical point, region, or structure across two or more observations. Nearly every stage of a sensor-fusion pipeline relies on getting those associations right:
 
 - **Visual Odometry**: Camera motion can only be recovered by tracking the 2D projections of the same 3D scene points across consecutive frames.
 - **Calibration**: Estimating camera-LiDAR extrinsics requires linking what both sensors see. Target-based calibration matches the same physical corner or plane, whereas targetless mutual-information methods (§5.4) measure statistical dependence across their overlapping field of view.
@@ -23,15 +21,15 @@ Depending on the sensors involved and whether a map already exists, corresponden
 
 #### 2D-2D Correspondence
 
-When two cameras—or one moving camera at two instants—view the same scene, matching seeks the 2D image projections of shared 3D points, forming the foundation of visual odometry, stereo disparity, and image stitching.
+When two cameras, or one moving camera at two instants, view the same scene, matching seeks the 2D image projections of shared 3D points, forming the foundation of visual odometry, stereo disparity, and image stitching.
 
-If point $\mathbf{p}_1 = (u_1, v_1)$ in image $I_1$ and point $\mathbf{p}_2 = (u_2, v_2)$ in image $I_2$ are projections of the same 3D point $\mathbf{X}$, the pair $(\mathbf{p}_1, \mathbf{p}_2)$ forms a correspondence. In the projective equations below, image points are written in homogeneous coordinates $(u, v, 1)^\top$ so that multiplication by a $3 \times 3$ matrix and inversion via $\mathbf{K}^{-1}$ are both well defined.
+If point $\mathbf{p}_1 = (u_1, v_1)$ in image $I_1$ and point $\mathbf{p}_2 = (u_2, v_2)$ in image $I_2$ are projections of the same 3D point $\mathbf{X}$, the pair $(\mathbf{p}_1, \mathbf{p}_2)$ forms a correspondence. In the projective equations below, image points are written in homogeneous coordinates $(u, v, 1)^\top$ so that multiplication by a $3 \times 3$ matrix and transformation by $\mathbf{K}^{-1}$ are both well defined.
 
 The two views are tied together geometrically by the **epipolar constraint**, which requires the ray through $\mathbf{p}_1$ and the ray through $\mathbf{p}_2$ to be coplanar:
 
 $$\mathbf{p}_2^\top \mathbf{F} \mathbf{p}_1 = 0$$
 
-Here $\mathbf{F}$ is the $3 \times 3$, rank-2 fundamental matrix. When camera intrinsics are known, multiplying out the calibration matrices gives the essential matrix $\mathbf{E} = \mathbf{K}_2^\top \mathbf{F} \mathbf{K}_1$, and the constraint takes the calibrated form:
+Here $\mathbf{F}$ is the $3 \times 3$, rank-2 fundamental matrix. When camera intrinsics $\mathbf{K}_1, \mathbf{K}_2$ are known, normalizing pixel coordinates yields the more compact essential matrix $\mathbf{E} = \mathbf{K}_2^\top \mathbf{F} \mathbf{K}_1$, and the constraint takes the calibrated form:
 
 $$\hat{\mathbf{p}}_2^\top \mathbf{E} \hat{\mathbf{p}}_1 = 0$$
 
@@ -45,11 +43,11 @@ Projecting a 3D point $\mathbf{X} = (X, Y, Z)^\top$ to its 2D pixel location $\m
 
 $$s \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = \mathbf{K} [\mathbf{R} | \mathbf{t}] \begin{bmatrix} X \\ Y \\ Z \\ 1 \end{bmatrix}$$
 
-With a minimal set of 6 correspondences (DLT), 4 correspondences (P3P with one disambiguating point), or 3 correspondences (P3P yielding up to four candidates), we can solve for the camera pose $(\mathbf{R}, \mathbf{t})$.
+Because 3D coordinates are already known, no scale ambiguity remains, unlike in 2D-2D correspondence. Solving for the camera pose $(\mathbf{R}, \mathbf{t})$ requires at least 6 correspondences with the linear DLT solver, or 3 correspondences with the minimal nonlinear P3P solver. Because P3P returns up to four candidate solutions, a fourth point is used to select the true pose.
 
 #### 3D-3D Correspondence
 
-When both observations already live in metric 3D space—as in LiDAR scan-to-scan odometry, multi-LiDAR calibration, or point-cloud loop closure—the task becomes pairing the same physical points across two point clouds.
+When both observations already live in metric 3D space (as in LiDAR scan-to-scan odometry, multi-LiDAR calibration, or point-cloud loop closure), the task becomes pairing the same physical points across two point clouds.
 
 Given corresponding pairs between $\mathcal{P} = \{\mathbf{p}_i\}$ and $\mathcal{Q} = \{\mathbf{q}_i\}$, estimating the rigid transformation $(\mathbf{R}, \mathbf{t})$ reduces to minimizing the sum of squared Euclidean residuals:
 
@@ -59,7 +57,7 @@ Because the correspondences are already paired, this least-squares problem admit
 
 ### 5.1.3 The Role of Correspondence in Sensor Fusion
 
-Downstream pose accuracy rises or falls with correspondence quality. Even a handful of false matches (outliers) can pull an estimator far off course, whereas scenes with too few reliable matches—such as blank walls or repetitive facades—leave motion underconstrained. How the field learned to extract distinctive features, reject outliers, and eventually move beyond local keypoints is the subject of the sections that follow.
+Accuracy in downstream state estimators (→ Chapter 4) and VO/VIO pipelines (→ Chapter 6) rises or falls with correspondence quality. Least-squares and factor-graph optimizers typically assume Gaussian residuals, so even a handful of false matches (outliers) can pull an estimator far off course. Conversely, scenes with too few reliable matches, such as blank walls or fog-obscured roads, leave motion underconstrained. How reliably a system operates depends on where it extracts features, how distinctively it describes them, and how effectively it rejects outliers, beginning with classical image detectors and descriptors.
 
 ---
 
@@ -71,7 +69,7 @@ Comparing every pixel in one image against every pixel in another is both comput
 
 #### Harris Corner Detector (1988)
 
-Not every pixel makes a good landmark. Shifting a small window over a flat wall produces almost no intensity change in any direction, while shifting along a straight edge produces change only perpendicular to the edge—leaving its exact position along the edge ambiguous. A **corner** is distinct precisely because intensity changes sharply no matter which direction the window moves.
+Not every pixel makes a good landmark. Shifting a small window over a flat wall produces almost no intensity change in any direction, while shifting along a straight edge produces change only perpendicular to the edge, leaving its exact position along the edge ambiguous. A **corner** is distinct precisely because intensity changes sharply no matter which direction the window moves.
 
 To formalize that directional sensitivity, the Harris detector measures the weighted sum of squared intensity differences when a window centered at $(x, y)$ in image $I$ is shifted by $(\Delta u, \Delta v)$:
 
@@ -97,7 +95,9 @@ $$R = \det(\mathbf{M}) - k \cdot \text{tr}(\mathbf{M})^2 = \lambda_1 \lambda_2 -
 
 With $k$ typically set to 0.04–0.06, $R$ is large and positive only when both eigenvalues are large. Pixels with $R > \text{threshold}$ undergo non-maximum suppression so only local response peaks survive as corners.
 
-**Limitations of Harris**: Although rotation invariant, the fixed window size makes Harris **not scale invariant**: zoom in closer, and a sharp corner blurs into a gently curved edge. Overcoming that scale sensitivity later motivated SIFT's scale-space pyramid. In practice, OpenCV computes the raw response map with a single function call, leaving thresholding and non-maximum suppression to the caller:
+**Limitations of Harris**: Although Harris is rotation invariant, its fixed window size makes it sensitive to scale changes. Zoom in closer, and a sharp corner blurs into a gently curved edge; SIFT (§5.2.2) addresses this limitation with a scale-space pyramid.
+
+In OpenCV, `cornerHarris` computes the raw response map $R$ for each pixel directly, leaving thresholding and non-maximum suppression to the caller:
 
 ```python
 import cv2
@@ -116,12 +116,12 @@ corners = harris_response > 0.01 * harris_response.max()
 
 #### FAST (Features from Accelerated Segment Test, 2006)
 
-While Harris offered a clean mathematical model of corners, computing Sobel gradients and structure tensors at every pixel was still too heavy for early real-time robotics running at tens of frames per second. FAST—proposed by [Rosten & Drummond (ECCV 2006; the link is the extended version by Rosten, Porter & Drummond, TPAMI 2010)](https://arxiv.org/abs/0810.2434)—trades gradient calculus for simple intensity comparisons to achieve **extreme detection speed**.
+While Harris offered a clean mathematical model of corners, computing Sobel gradients and structure tensors at every pixel was still too heavy for real-time SLAM or embedded processors. FAST eliminates derivative calculations altogether and relies on simple intensity comparisons to speed up corner detection. Rosten and Drummond first introduced the segment-test detector at ICCV 2005 and combined it with decision-tree learning at ECCV 2006 to accelerate it further. According to benchmarks in the extended version by [Rosten, Porter & Drummond (TPAMI 2010)](https://arxiv.org/abs/0810.2434), FAST consumed less than 5% of the available processing time on real-time PAL video, whereas Harris required 115% and SIFT exceeded 195%, missing real-time rates.
 
 Instead of derivatives, FAST inspects a 16-pixel Bresenham circle of radius 3 around each candidate pixel $p$:
 
 1. Examine the 16 pixels along the ring around $p$.
-2. Declare $p$ a corner if $N$ contiguous pixels on the circle (typically $N=12$) are all brighter than $I_p + t$ or all darker than $I_p - t$.
+2. Declare $p$ a corner if $N$ contiguous pixels on the circle are all brighter than $I_p + t$ or all darker than $I_p - t$. The original 2005 detector used $N=12$, while $N=9$ gave the highest repeatability and became the OpenCV default.
 3. Apply a fast-reject pre-test when $N=12$: check only the four compass pixels at positions 1, 5, 9, and 13 first, and discard $p$ immediately unless at least three of them pass the same bright or dark threshold. Because that four-point shortcut is mathematically valid only for $N=12$ and does not generalize to variants such as $N=9$, FAST trains a decision tree to choose the optimal test order in general.
 
 Formally, the detector tests whether such a bright or dark arc exists around $p$:
@@ -132,7 +132,7 @@ where $t$ is the intensity threshold.
 
 **Decision tree learning**: To squeeze out additional speed, FAST trains an ID3 decision tree on representative images to learn which ring pixel to inspect next so non-corners are rejected in as few comparisons as possible.
 
-**Limitations of FAST**: Raw speed comes at the expense of invariance and matching capability—FAST provides neither orientation nor scale, and it outputs only keypoint coordinates without a descriptor. ORB was designed specifically to fill those two gaps without sacrificing FAST's speed:
+**Limitations of FAST**: Raw speed comes at the expense of invariance and matching capability. FAST provides neither orientation nor scale, and it outputs only keypoint coordinates without a descriptor. ORB was designed specifically to fill those two gaps without sacrificing FAST's speed:
 
 ```python
 # FAST Corner Detection
@@ -143,21 +143,21 @@ print(f"Detected {len(keypoints)} keypoints")
 
 #### ORB (Oriented FAST and Rotated BRIEF, 2011)
 
-By 2011, SIFT and SURF were accurate but both computationally heavy and encumbered by patents. [Rublee et al. (2011)](https://ieeexplore.ieee.org/document/6126544) introduced ORB as a fast, open alternative that **augments the FAST detector with orientation and pyramid scale, and upgrades the BRIEF binary descriptor with rotation invariance**.
+By 2011, SIFT and SURF were accurate but both computationally heavy and encumbered by patents. [Rublee et al. (2011)](https://ieeexplore.ieee.org/document/6126544) introduced ORB as a fast, open alternative that augments the FAST detector with orientation and pyramid scale, and upgrades the BRIEF binary descriptor with rotation invariance.
 
 To supply the orientation missing from FAST (**oFAST**, or Oriented FAST), ORB computes the **intensity centroid** of the patch surrounding each detected corner. Using the image moments of the patch:
 
 $$m_{pq} = \sum_{x, y} x^p y^q I(x, y)$$
 
-the intensity-weighted centroid sits at $\mathbf{C} = (m_{10}/m_{00}, m_{01}/m_{00})$, and the vector from the keypoint center to $\mathbf{C}$ defines the dominant orientation $\theta = \text{atan2}(m_{01}, m_{10})$. To handle scale changes as well, ORB constructs an image pyramid (typically 8 levels) and runs FAST independently at each level.
+the intensity-weighted centroid sits at $\mathbf{C} = (m_{10}/m_{00}, m_{01}/m_{00})$, and the vector from the keypoint center to $\mathbf{C}$ defines the dominant orientation $\theta = \text{atan2}(m_{01}, m_{10})$. To handle scale changes as well, ORB constructs an image pyramid (8 levels by default in OpenCV) and runs FAST independently at each level.
 
 For description (**rBRIEF**, or Rotated BRIEF), BRIEF converts a patch into a binary string by evaluating pairwise intensity tests at sampled offsets $(x_i, y_i)$:
 
 $$\tau(\mathbf{p}; x_i, y_i) = \begin{cases} 1 & \text{if } I(\mathbf{p}, x_i) < I(\mathbf{p}, y_i) \\ 0 & \text{otherwise} \end{cases}$$
 
-Stacking 256 such tests yields a compact 256-bit (32-byte) descriptor. Naive BRIEF fails as soon as the camera rolls in-plane, so ORB steers the sampling pairs by the keypoint orientation $\theta$ to achieve **rotation invariance**. Moreover, rather than choosing point pairs completely at random, ORB selects them greedily during offline training to maximize variance while minimizing pairwise correlation, sharpening discriminability.
+Stacking 256 such tests yields a compact 256-bit (32-byte) descriptor. Naive BRIEF fails as soon as the camera rolls in-plane, so ORB steers the sampling pairs by the keypoint orientation $\theta$ to achieve rotation invariance. Moreover, rather than choosing point pairs completely at random, ORB selects them greedily during offline training to maximize variance while minimizing pairwise correlation, sharpening discriminability.
 
-Because ORB pairs fast pyramid FAST corners with a binary descriptor matched via Hamming distance, it became **the core feature of the ORB-SLAM series** and remains a staple of CPU-constrained SLAM pipelines:
+Because ORB pairs fast pyramid FAST corners with a binary descriptor matched via Hamming distance, it became the core feature of the ORB-SLAM series and remains a staple of CPU-constrained SLAM pipelines:
 
 ```python
 # ORB Detection & Description
@@ -168,11 +168,11 @@ keypoints, descriptors = orb.detectAndCompute(img, None)
 
 ### 5.2.2 Blob Detection: SIFT → SURF
 
-While corner detectors look for sharp intersections of edges, blob detectors search across scales for regions whose intensity stands out from their surroundings—allowing them to handle large zoom changes that break fixed-window corner detectors.
+While corner detectors look for sharp intersections of edges, blob detectors search across scales for regions whose intensity stands out from their surroundings, allowing them to handle large zoom changes that break fixed-window corner detectors.
 
 #### SIFT (Scale-Invariant Feature Transform, 2004)
 
-Proposed by [Lowe (2004)](https://link.springer.com/article/10.1023/B:VISI.0000029664.99615.94), SIFT is a landmark keypoint detector and descriptor built from the ground up for invariance to scale and in-plane rotation, while keeping its normalized gradient descriptor resilient to illumination shifts and moderate affine distortion. It served as the field's accuracy benchmark for over a decade, and its US patent expired in 2020. SIFT operates in four stages:
+Proposed by [Lowe (2004)](https://link.springer.com/article/10.1023/B:VISI.0000029664.99615.94), SIFT is a keypoint detector and descriptor built for invariance to scale and in-plane rotation, while keeping its normalized gradient descriptor resilient to illumination shifts and moderate affine distortion. It served as the field's accuracy benchmark for nearly two decades, and its US patent (US 6,711,293) expired in March 2020, allowing unrestricted use. SIFT operates in four stages:
 
 **Stage 1 — Scale-Space Extrema Detection (DoG)**: To find features at their natural physical size, SIFT builds a continuous scale-space by convolving the image with Gaussians of increasing width $\sigma$:
 
@@ -182,13 +182,13 @@ where $G(x, y, \sigma) = \frac{1}{2\pi\sigma^2} \exp\left(-\frac{x^2 + y^2}{2\si
 
 $$D(x, y, \sigma) = L(x, y, k\sigma) - L(x, y, \sigma) \approx (k-1)\sigma^2 \nabla^2 G$$
 
-Candidate keypoints are local maxima or minima in $(x, y, \sigma)$, found by comparing each pixel in a DoG level against its 26 neighbors—8 in the same image plane plus 9 each in the scales immediately above and below.
+Candidate keypoints are local maxima or minima in $(x, y, \sigma)$, found by comparing each pixel in a DoG level against its 26 neighbors: 8 in the same image plane plus 9 each in the scales immediately above and below.
 
 **Stage 2 — Keypoint Localization**: Discrete grid sampling only pins down keypoints to integer pixels and discrete scale steps. SIFT refines each candidate to sub-pixel and sub-scale accuracy using a second-order Taylor expansion of $D(\mathbf{x})$:
 
 $$D(\mathbf{x}) = D + \frac{\partial D}{\partial \mathbf{x}}^\top \mathbf{x} + \frac{1}{2} \mathbf{x}^\top \frac{\partial^2 D}{\partial \mathbf{x}^2} \mathbf{x}$$
 
-Setting the derivative to zero locates the interpolated extremum at $\hat{\mathbf{x}} = -\frac{\partial^2 D}{\partial \mathbf{x}^2}^{-1} \frac{\partial D}{\partial \mathbf{x}}$. Candidates with weak contrast ($|D(\hat{\mathbf{x}})| < 0.03$) are discarded as noise, and candidates lying along straight edges—which have one large principal curvature and one tiny one—are filtered out by thresholding the ratio of eigenvalues of the 2D spatial Hessian.
+Setting the derivative to zero locates the interpolated extremum at $\hat{\mathbf{x}} = -\frac{\partial^2 D}{\partial \mathbf{x}^2}^{-1} \frac{\partial D}{\partial \mathbf{x}}$. SIFT then filters out two unstable candidate types. First, when pixel values are normalized to $[0, 1]$, low-contrast points with $|D(\hat{\mathbf{x}})| < 0.03$ are discarded as likely noise. Second, candidates along straight edges have one large principal curvature and one tiny one, so thresholding the eigenvalue ratio of the 2D spatial Hessian removes them.
 
 **Stage 3 — Orientation Assignment**: To make the descriptor rotation invariant, SIFT accumulates gradient magnitudes and orientations within a Gaussian-weighted neighborhood ($\sigma = 1.5 \times$ keypoint scale) into a 36-bin histogram. The dominant peak sets the keypoint's canonical orientation, and any secondary peak reaching at least 80% of the maximum spawns an additional keypoint at that orientation.
 
@@ -196,7 +196,9 @@ Setting the derivative to zero locates the interpolated extremum at $\hat{\mathb
 
 $$\text{Descriptor} = 4 \times 4 \times 8 = 128\text{-dimensional vector}$$
 
-SIFT L2-normalizes this 128-dimensional vector to remove linear contrast changes, then clips any component above 0.2 and renormalizes—a simple trick that bounds the impact of specular highlights and nonlinear illumination shifts. In OpenCV, detecting and describing SIFT features takes only two lines:
+SIFT L2-normalizes this 128-dimensional vector to remove linear contrast changes, then clips any component above 0.2 and renormalizes. This clipping step bounds the impact of specular highlights and nonlinear illumination shifts.
+
+In OpenCV, `cv2.SIFT_create` extracts SIFT keypoints and 128-dimensional floating-point descriptors directly:
 
 ```python
 # SIFT Detection & Description
@@ -216,11 +218,11 @@ $$\det(\mathbf{H}) = D_{xx} D_{yy} - (0.9 \cdot D_{xy})^2$$
 
 - **Compact 64-dimensional descriptor**: Rather than 128 histogram bins, SURF sums Haar wavelet responses and their absolute values over a $4 \times 4$ grid, cutting the floating-point vector in half to 64 dimensions.
 
-While SURF was engineered to approximate Hessian scale-space responses efficiently with integral images and box filters, actual speed and accuracy margins depend on the implementation, image resolution, and hardware. Because of historical patent restrictions, SURF sees little use in modern codebases; real-time systems favor ORB, whereas accuracy-sensitive pipelines turn to SIFT or learned features.
+While SURF was engineered to approximate Hessian scale-space responses efficiently with integral images and box filters, actual speed and accuracy margins depend on the implementation, image resolution, and hardware. Moreover, due to patent restrictions, SURF is separated into OpenCV's non-free `xfeatures2d` module rather than the core package, making deployment cumbersome. For these practical reasons, real-time SLAM systems (such as the ORB-SLAM family) typically choose ORB, whereas offline 3D reconstruction pipelines requiring high precision (such as COLMAP) turn to patent-expired SIFT.
 
 ### 5.2.3 Binary Descriptors: BRIEF, ORB, BRISK
 
-Floating-point descriptors such as SIFT's 128-D vector demand 512 bytes per keypoint and floating-point L2 distance evaluations. Binary descriptors take a radically lighter route: they encode local appearance as a compact bit string by comparing pairs of pixel intensities, allowing matching via Hamming distance—implemented with bitwise XOR and `popcount`—which is typically far cheaper than floating-point L2 norms, though the exact speedup depends on descriptor length, library implementation, and CPU architecture. The table below compares three widely used binary descriptors:
+Floating-point descriptors such as SIFT's 128-D vector demand 512 bytes per keypoint and floating-point L2 distance evaluations. Binary descriptors take a lighter route by encoding local appearance as a compact bit string from pairwise intensity comparisons. Matching then reduces to Hamming distance via bitwise XOR and `popcount`, which is typically far cheaper than floating-point L2 norms. The exact speedup depends on descriptor length, library implementation, and CPU architecture. The table below compares three widely used binary descriptors:
 
 | Descriptor | Bits | Features |
 |-----------|--------|------|
@@ -236,9 +238,9 @@ Computing the Hamming distance between two descriptors $\mathbf{a}$ and $\mathbf
 
 $$d_H(\mathbf{a}, \mathbf{b}) = \text{popcount}(\mathbf{a} \oplus \mathbf{b})$$
 
-### 5.2.4 Technical Lineage: A History of the Accuracy vs. Speed Trade-off
+### 5.2.4 Technical Lineage of Classical Features
 
-Taken together, classical feature design reads as a sustained push-and-pull between geometric invariance and real-time throughput:
+Classical feature algorithms evolved between two competing requirements: scale invariance and real-time speed. Arranged by publication order, the lineage reads as follows:
 
 ```
 Harris (1988)     — Mathematical definition of corner detection
@@ -252,13 +254,13 @@ FAST (2006)       — extreme-speed detection (no descriptor)
 ORB (2011)        — oFAST + rBRIEF, 256-bit binary (Hamming matching)
 ```
 
-That same tension persists in the deep-learning era: SuperPoint, for instance, jointly learns detection and description to handle severe viewpoint and illumination shifts, yet its roughly 70 FPS throughput on 640×480 images (§5.5.1) remains tied to GPU hardware rather than lightweight CPU bit operations. Once keypoints and descriptors are extracted, however, the next challenge is deciding which pairs actually match—and filtering out the ones that do not.
+Once keypoints and descriptors are extracted from each image, the next task is pairing them across views and filtering out false correspondences.
 
 ---
 
 ## 5.3 Traditional Matching & Outlier Rejection
 
-Detecting keypoints and computing descriptors in two images only sets the stage; a matching step is still needed **to decide which pairs actually depict the same 3D scene point**—and a geometric verification step must weed out the inevitable false positives.
+With descriptors extracted from both images, a matching step must pair points that depict the same 3D scene point. Because repeating patterns and occlusions create false positives, geometric verification must then weed out those mismatches.
 
 ### 5.3.1 Brute-Force Matching
 
@@ -276,7 +278,7 @@ matches = sorted(matches, key=lambda x: x.distance)
 
 ### 5.3.2 FLANN (Fast Library for Approximate Nearest Neighbors)
 
-Once an image contains thousands of keypoints—or a localization system searches against a map with hundreds of thousands of descriptors—exhaustive $O(N \cdot M \cdot D)$ comparison becomes too slow. FLANN solves this by switching to **approximate nearest neighbor (ANN) search**, automatically selecting among indexing structures such as randomized kd-trees or hierarchical k-means trees to trade exactness for sub-linear lookup time. Requesting `k=2` neighbors per query sets up the ratio test described next:
+Once an image contains thousands of keypoints, or a localization system searches against a map with hundreds of thousands of descriptors, exhaustive $O(N \cdot M \cdot D)$ comparison becomes too slow. FLANN solves this by switching to **approximate nearest neighbor (ANN) search**, automatically selecting among indexing structures such as randomized kd-trees or hierarchical k-means trees to trade exactness for sub-linear lookup time. Requesting `k=2` neighbors per query supplies the top two candidates needed for Lowe's ratio test (§5.3.3):
 
 ```python
 # FLANN Matching for SIFT
@@ -290,7 +292,7 @@ matches = flann.knnMatch(desc1, desc2, k=2)  # k=2 for ratio test
 
 ### 5.3.3 Lowe's Ratio Test
 
-Nearest-neighbor distance alone is a surprisingly poor filter: in scenes with repetitive facades, foliage, or low texture, a wrong match can still sit close in descriptor space if dozens of nearly identical patches exist. Proposed by Lowe (2004) alongside SIFT, the ratio test asks not whether the closest match is small in absolute terms, but whether it is **distinctively better than the runner-up**. A match is kept only if the ratio between the nearest distance and the second-nearest distance falls below a threshold $\tau$ (typically 0.7–0.8):
+Nearest-neighbor distance alone is a poor filter: in scenes with repetitive facades, foliage, or low texture, a wrong match can still sit close in descriptor space if dozens of nearly identical patches exist. Proposed by Lowe (2004) alongside SIFT, the ratio test asks not whether the closest match is small in absolute terms, but whether it is distinctively better than the runner-up. A match is kept only if the ratio between the nearest distance and the second-nearest distance falls below a threshold $\tau$ (typically 0.7–0.8; 0.8 in Lowe's original paper):
 
 $$\frac{d(\mathbf{f}, \mathbf{f}_1)}{d(\mathbf{f}, \mathbf{f}_2)} < \tau$$
 
@@ -306,15 +308,15 @@ for m, n in matches:  # m: best, n: second best
 
 ### 5.3.4 The RANSAC Family: RANSAC → PROSAC → MAGSAC++
 
-Even after mutual checks and Lowe's ratio test, **outliers (false correspondences)** survive—especially when moving objects, repeating structures, or wide baseline changes fool local descriptors. Ordinary least squares breaks completely under even a single severe outlier, so estimating a geometric model (such as a fundamental or essential matrix) requires a robust estimator that discovers inliers and model parameters together.
+Even after mutual checks and Lowe's ratio test, **outliers (false correspondences)** survive, especially when moving objects, repeating structures, or wide baseline changes fool local descriptors. Ordinary least squares breaks completely under even a single severe outlier, so estimating a geometric model (such as a fundamental or essential matrix) requires a robust estimator that discovers inliers and model parameters together.
 
 #### RANSAC (Random Sample Consensus, 1981)
 
-Introduced by [Fischler & Bolles (1981)](https://dl.acm.org/doi/10.1145/358669.358692), RANSAC flips the usual estimation logic on its head: rather than fitting to all data and hoping outliers wash out, it repeatedly guesses minimal subsets, tests how many points agree with each guess, and refines on the winners:
+Introduced by [Fischler & Bolles (1981)](https://dl.acm.org/doi/10.1145/358669.358692), RANSAC reverses the usual estimation strategy. Rather than fitting all data at once and hoping outliers wash out, it samples minimal subsets repeatedly, scores each hypothesis by consensus, and refines on the winner:
 
-1. Randomly sample the minimum $n$ matches needed to fit the model (for example, 8 or 7 points for a fundamental matrix, or 5 points for an essential matrix).
+1. Randomly sample the minimum $n$ matches needed to fit the model: 8 or 7 points for a fundamental matrix, or 5 points for an essential matrix.
 2. Solve for a candidate geometric model from that minimal sample.
-3. Score the candidate by counting its consensus set (inliers)—all matches whose geometric error lies within an inlier threshold $t$.
+3. Score the candidate by counting its consensus set (inliers), meaning all matches whose geometric error lies within an inlier threshold $t$.
 4. Keep the candidate with the largest consensus set.
 5. Re-estimate the final model using all inliers in that winning consensus set.
 
@@ -322,7 +324,7 @@ How many random draws does RANSAC need? If the true inlier fraction is $w$ and e
 
 $$k = \frac{\log(1 - p)}{\log(1 - w^n)}$$
 
-where $p$ is the desired success probability, $w$ is the inlier ratio, and $n$ is the minimal sample size. With 50% inliers ($w=0.5$), an 8-point fundamental-matrix solver ($n=8$), and 99% confidence ($p=0.99$), RANSAC needs roughly $k \approx 1177$ iterations—and that count climbs rapidly as $w$ drops or $n$ grows. OpenCV bundles minimal sampling, consensus scoring, and re-estimation into `cv2.findFundamentalMat`:
+where $p$ is the desired success probability, $w$ is the inlier ratio, and $n$ is the minimal sample size. With 50% inliers ($w=0.5$), an 8-point fundamental-matrix solver ($n=8$), and 99% confidence ($p=0.99$), RANSAC needs roughly $k \approx 1177$ iterations, and that count climbs rapidly as $w$ drops or $n$ grows. OpenCV bundles minimal sampling, consensus scoring, and re-estimation into `cv2.findFundamentalMat`:
 
 ```python
 # Estimate the fundamental matrix with RANSAC
@@ -337,17 +339,17 @@ inlier_matches = [m for m, flag in zip(good_matches, mask.ravel()) if flag]
 
 #### PROSAC (Progressive Sample Consensus, 2005)
 
-Standard RANSAC treats every candidate match as equally plausible, sampling uniformly across the entire list even though descriptor matching already told us which pairs look strongest. Proposed by Chum & Matas, PROSAC **orders matches by a quality score (such as descriptor distance or ratio-test margin)** and grows its sampling pool progressively from the highest-ranked matches outward. When that quality score correlates well with true inlier probability, PROSAC hits an uncorrupted minimal sample far earlier than uniform sampling, though the actual speedup depends on how well calibrated the scores are and how inliers are distributed in the ranking.
+Standard RANSAC treats every candidate match as equally plausible, sampling uniformly across the entire list even though descriptor matching already provides quality scores such as descriptor distance or Lowe's ratio. Proposed by Chum & Matas (CVPR 2005), **PROSAC** orders matches by quality score and progressively expands its sampling pool from the top-ranked candidates outward. When higher quality rank correlates with higher true inlier probability, PROSAC reaches a valid model in far fewer iterations than uniform sampling. Conversely, when quality ranks are uncorrelated with true inliers, the sampling pool expands outward and converges at roughly the same rate as standard RANSAC.
 
 #### MAGSAC / MAGSAC++ (2019/2020)
 
-Classic RANSAC also suffers from a brittle hyperparameter: **the hard inlier threshold $t$**. Set $t$ too tight, and noisy true correspondences get thrown away; set $t$ too loose, and false matches slip into the consensus set and bias the fit. Barath et al. removed this brittle hard cutoff in MAGSAC and MAGSAC++ by marginalizing model quality over a continuum of noise scales $\sigma \in [0, \sigma_{\max}]$:
+Classic RANSAC also suffers from a brittle hyperparameter: the hard inlier threshold $t$. Set $t$ too tight, and noisy true correspondences get thrown away; set $t$ too loose, and false matches slip into the consensus set and bias the fit. Barath et al. proposed MAGSAC (CVPR 2019) and its successor MAGSAC++ (CVPR 2020) to reduce sensitivity to a single cutoff by marginalizing model quality over a continuum of noise scales $\sigma \in [0, \sigma_{\max}]$:
 
 $$Q(\theta) = \int_0^{\sigma_{\max}} q(\theta, \sigma) f(\sigma) d\sigma$$
 
 where $q(\theta, \sigma)$ measures the quality of model $\theta$ at threshold $\sigma$, and $f(\sigma)$ is a prior over noise levels.
 
-Building on this idea, MAGSAC++ speeds up the marginalization and replaces the final unweighted refit with a weighted least-squares step ($\sigma$-consensus) that downweights borderline points smoothly. Rather than relying on a sharp inlier/outlier boundary, sensitivity to the cutoff drops substantially—though an upper integration bound $\sigma_{\max}$ still remains. In OpenCV's `USAC_MAGSAC`, that bound is taken as the larger of `ransacReprojThreshold` and a model-specific internal default (2.5 for the fundamental matrix), while `ransacReprojThreshold` still governs the termination check and the binary `mask` returned to the caller:
+Building on this idea, **MAGSAC++** reformulates the marginalization into a much faster weighting function and refines the model via iteratively reweighted least squares (IRLS, $\sigma$-consensus). Because it does not rely on a single hard threshold, sensitivity to cutoff selection drops substantially, though an upper integration bound $\sigma_{\max}$ still must be specified. In OpenCV's `USAC_MAGSAC`, that bound is taken as the larger of `ransacReprojThreshold` and a model-specific internal default (2.5 for the fundamental matrix), while `ransacReprojThreshold` still governs the termination check and the binary `mask` returned to the caller:
 
 ```python
 # OpenCV's USAC (includes MAGSAC++)
@@ -386,16 +388,16 @@ Robust geometric estimation has progressed steadily from brittle least-squares f
 ```
 Least Squares (vulnerable to outliers)
     ↓ handling outliers
-RANSAC (1981)   — a landmark random-sampling paradigm for robust estimation
+RANSAC (1981)   — representative starting point for random-sampling robust estimation
     ↓ exploiting prior information
 PROSAC (2005)   — progressive sampling based on match quality
-    ↓ threshold automation
-MAGSAC++ (2020) — robust estimation without an inlier threshold
+    ↓ reducing threshold dependence
+MAGSAC++ (2020) — robust estimation integrating weights across σ rather than picking one threshold
     ↓ learning-based rejection
 GeoTransformer (2022) — direct transformation estimation without RANSAC
 ```
 
-Every method up to this point assumes the two observations share comparable local texture or geometry. What happens when two sensors observe completely different physical quantities—such as an RGB camera and a LiDAR intensity scan? That requires stepping away from local keypoints entirely and turning to information theory.
+Every method up to this point assumes the two observations share comparable local texture or geometry. When two sensors operate on different physical principles, such as a camera image and LiDAR reflectance intensity, their brightness and texture share little local structure. Registration then turns from local keypoints to information theory, using statistical dependence across the whole signal.
 
 ---
 
@@ -419,15 +421,15 @@ $$I(X; Y) = H(X) + H(Y) - H(X, Y)$$
 
 where $H(X) = -\sum_x p(x) \log p(x)$ is the marginal entropy of $X$ and $H(X, Y) = -\sum_{x,y} p(x, y) \log p(x, y)$ is their joint entropy.
 
-**Intuition**: When two observations of the same scene are properly aligned, knowing a pixel's value in image $A$ sharply narrows the likely values at the corresponding location in image $B$. That predictability collapses the joint entropy $H(X, Y)$ and drives $I(X; Y)$ to a peak. Misalignment scrambles the pairing, spreads out the joint distribution, and causes $I(X; Y)$ to fall. Because MI captures **arbitrary nonlinear statistical dependence**, it succeeds even where linear correlation fails.
+**Intuition**: When two observations of the same scene are properly aligned, knowing a pixel's value in image $A$ sharply narrows the likely values at the corresponding location in image $B$. That predictability collapses the joint entropy $H(X, Y)$ and drives $I(X; Y)$ to a peak. Misalignment scrambles the pairing, spreads out the joint distribution, and causes $I(X; Y)$ to fall. Because MI captures arbitrary nonlinear statistical dependence, it succeeds even where linear correlation fails.
 
 ### 5.4.2 MI-Based Multi-Modality Registration
 
-Originally pioneered in medical imaging to align CT and MRI scans, MI excels at **registering observations across distinct sensor modalities** because it makes no assumption about how intensities map from one sensor to the other.
+MI is widely used in image registration because it can align multimodal sensor data without intermediate feature conversion. Its effectiveness became widely known around 1995 when Viola and Wells, along with Collignon and Maes, first introduced it to align CT and MRI scans in medical imaging.
 
-Consider why simpler photometric scores break down across modalities: in CT and MRI of the same anatomy, cortical bone appears bright in CT yet dark in MRI, and soft tissues invert or remap nonlinearly. Comparing raw intensity differences (SSD) or linear correlation (NCC) fails under such non-monotonic intensity relationships. MI sidesteps that hurdle altogether because it only measures whether intensities covary consistently, regardless of whether the mapping is inverted, curved, or many-to-one.
+Consider why simpler photometric scores break down across modalities: in CT and MRI of the same anatomy, bone appears bright in CT yet dark in MRI. Comparing raw intensity differences (SSD) or linear correlation (NCC) fails because both assume identical or linearly proportional intensities. MI sidesteps that hurdle altogether because it only measures statistical dependence between the two intensity distributions, regardless of whether the mapping is negatively correlated, nonlinear, or non-monotonic.
 
-In robotics, this exact property makes MI natural for **camera-LiDAR alignment**: LiDAR reflectance intensity and camera pixel brightness capture completely different physical properties, yet both trace the same object boundaries and surface materials in the shared scene, producing high mutual information when properly registered.
+In robotics, this property makes MI well suited to camera-LiDAR alignment (→ Chapter 3). Although LiDAR reflectance intensity and camera RGB brightness measure different physical quantities, surfaces such as white lane markings and retroreflective traffic signs stand out clearly in both sensors. Under the true extrinsics, their statistical dependence peaks and maximizes MI.
 
 ### 5.4.3 Practical Computation of MI and NMI
 
@@ -438,7 +440,7 @@ In image or scan registration, the underlying probability distributions $p(x)$, 
 3. Sum along the rows and columns of the histogram to obtain the marginals $p(a)$ and $p(b)$.
 4. Evaluate $I(A; B)$ from the marginal and joint entropies.
 
-Raw mutual information has a subtle flaw during optimization: changing the transformation $T$ also changes the size of the overlapping region, which can artificially raise or lower $I(A; B)$ even when alignment worsens. **Normalized Mutual Information (NMI)** dampens that sensitivity to overlap area, either as the ratio of marginal entropies to joint entropy:
+Raw mutual information has a subtle flaw during optimization: changing the transformation $T$ also changes the size of the overlapping region, and shrinking overlap toward background pixels can artificially raise $I(A; B)$. **Normalized Mutual Information (NMI)** dampens that sensitivity to overlap area by normalizing with marginal or joint entropy (Studholme et al., 1999):
 
 $$NMI(A, B) = \frac{H(A) + H(B)}{H(A, B)}$$
 
@@ -446,15 +448,15 @@ or equivalently as the symmetric uncertainty coefficient:
 
 $$NMI(A, B) = \frac{2 \cdot I(A; B)}{H(A) + H(B)}$$
 
-Because NMI stays stable as the overlap region expands or contracts, practitioners almost always prefer it over unnormalized MI.
+When the overlap region varies during registration, NMI is much more stable than unnormalized MI.
 
 ### 5.4.4 MI Gradient Computation
 
-Optimizing an MI-based objective with gradient descent or Gauss-Newton requires differentiating the objective with respect to the transformation parameters $\xi$ of $T_\xi$:
+Optimizing an MI-based objective with continuous gradient methods such as gradient descent requires differentiating the objective with respect to the transformation parameters $\xi$ of $T_\xi$:
 
 $$\frac{\partial I}{\partial \xi} = \sum_{a, b} \frac{\partial p(a, b)}{\partial \xi} \left(1 + \log \frac{p(a, b)}{p(a) p(b)}\right)$$
 
-Standard hard-binned histograms are piecewise constant and therefore non-differentiable. To make $\partial p(a, b) / \partial \xi$ smooth, gradient-based implementations replace hard binning with continuous **Parzen window (kernel density estimation)** or **B-spline** histogram weights. Even then, MI objectives often exhibit local ripples from interpolation artifacts, so practical calibration tools frequently bypass derivatives altogether and use derivative-free search such as **Nelder-Mead simplex** (as in the calibration toolbox of Koide et al., 2023).
+Standard hard-binned histograms are step functions and therefore non-differentiable. To make $\partial p(a, b) / \partial \xi$ smooth, gradient-based implementations replace hard binning with continuous **Parzen window (kernel density estimation)** or **B-spline** basis weights. To avoid the overhead of derivative calculation and local minima, gradient-free optimization such as **Nelder-Mead simplex** is also widely used; for example, the camera-LiDAR calibration toolbox of Koide et al. (2023) minimizes NID (§5.4.5) via Nelder-Mead.
 
 ### 5.4.5 Why MI Is Used for Calibration
 
@@ -504,6 +506,8 @@ def compute_nid(img_a, img_b, bins=256):
     return 1.0 - mi / hxy if hxy > 0 else 1.0
 ```
 
+MI and NID align heterogeneous modalities purely through statistical dependence. When matching two views from the same camera modality, however, comparing local visual features directly is far more precise.
+
 ---
 
 ## 5.5 Learning-Based Feature Detection & Description
@@ -512,7 +516,7 @@ Returning from cross-modal alignment to camera-to-camera matching, classical det
 
 ### 5.5.1 SuperPoint (2018): Self-Supervised Integration of Detection and Description
 
-Unlike object classification, keypoint detection has no objective human ground truth—annotators disagree on which pixels in a natural scene count as "good corners." [DeTone et al. (2018)](https://arxiv.org/abs/1712.07629) sidestepped manual labeling in SuperPoint by **computing keypoint locations and descriptors in a single fully convolutional network** trained via self-supervised Homographic Adaptation.
+Unlike object classification, keypoint detection has no objective human ground truth, since annotators disagree on which pixels in a natural scene count as "good corners." [DeTone et al. (2018)](https://arxiv.org/abs/1712.07629) sidestepped manual labeling in **SuperPoint** by computing keypoint locations and descriptors in a single fully convolutional network trained via self-supervised **Homographic Adaptation**.
 
 #### Homographic Adaptation Training Strategy
 
@@ -521,19 +525,19 @@ Rather than asking humans to label corners, SuperPoint generates pseudo ground t
 1. Warp a single unlabeled image with 100 or more random homographies.
 2. Run the current detector independently on every warped view.
 3. Project all detected keypoints back into the original image frame and aggregate their heatmaps.
-4. Retain only those points **detected consistently across transformations** as pseudo ground-truth keypoints.
+4. Retain only those points detected consistently across transformations as pseudo ground-truth keypoints.
 
 By demanding repeatability under synthetic viewpoint warps, the detector learns to fire on stable geometric landmarks without human labels.
 
 #### Two-Stage Training: MagicPoint → SuperPoint
 
-Bootstrapping this self-supervised loop requires an initial detector that already knows what a geometric corner looks like, so training proceeds in two stages. First, a base corner/junction detector (**MagicPoint**) is trained on the Synthetic Shapes dataset—rendered triangles, rectangles, stars, and line segments whose exact corner coordinates are known analytically. Second, MagicPoint is applied with Homographic Adaptation to unlabeled real photographs such as MS-COCO to harvest real-scene pseudo ground truth, which then trains the full **SuperPoint** network jointly for detection and description.
+Bootstrapping this self-supervised loop requires an initial detector that already knows what a geometric corner looks like, so training proceeds in two stages. First, a base corner/junction detector (**MagicPoint**) is trained on the Synthetic Shapes dataset, which consists of rendered triangles, rectangles, stars, and line segments with analytically known corners. Second, MagicPoint is applied with Homographic Adaptation to unlabeled real photographs such as MS-COCO to harvest real-scene pseudo ground truth, which then trains the full **SuperPoint** network jointly for detection and description.
 
 #### Architecture
 
 A shared VGG-style convolutional encoder downsamples the image and splits into two decoder heads:
 
-- **Interest Point Decoder**: Partitions the image into an $8 \times 8$ pixel grid and predicts a 65-channel softmax per cell—64 bins for the sub-cell pixel coordinates plus 1 "no interest point" dustbin channel—reshaping the non-dustbin probabilities into a full-resolution keypoint heatmap.
+- **Interest Point Decoder**: Partitions the image into an $8 \times 8$ pixel grid and predicts a 65-channel softmax per cell, covering 64 sub-cell pixel positions plus 1 "no interest point" dustbin channel. Dropping the dustbin channel and reshaping the remaining 64 channels yields a full-resolution keypoint heatmap.
 - **Descriptor Decoder**: Outputs a 256-dimensional descriptor map at reduced resolution, samples descriptor vectors at detected keypoint coordinates via bicubic interpolation, and applies L2 normalization.
 
 #### Training Loss
@@ -544,7 +548,7 @@ $$L_{desc} = \sum_{(i,j) \in \text{pos}} \max(0, m_p - \mathbf{d}_i^\top \mathbf
 
 where $m_p$ and $m_n$ are the positive and negative similarity margins.
 
-Because both heads share one forward pass, inference is fast: the SuperPoint paper reports roughly 70 FPS on 640×480 images in the authors' GPU implementation, though actual throughput varies with modern GPUs and keypoint budgets. Through the `lightglue` package, running SuperPoint takes only a few lines of PyTorch:
+Because both heads share one forward pass, inference is fast: the SuperPoint paper reports roughly 70 FPS on 640×480 images on a Titan X GPU, though actual throughput varies with modern GPUs and keypoint budgets. With the `lightglue` package, SuperPoint extracts keypoints and descriptors in PyTorch as follows:
 
 ```python
 import torch
@@ -566,9 +570,14 @@ with torch.no_grad():
 
 ### 5.5.2 D2-Net (2019): Detect-and-Describe Jointly
 
-SuperPoint shares a backbone yet still separates detection and description into distinct decoder branches, meaning low-level corners can be detected even where high-level descriptors struggle. [D2-Net (Dusmanu et al., 2019)](https://arxiv.org/abs/1905.03561) pushes integration a step further by **performing detection and description simultaneously from the very same feature map**.
+Where SuperPoint shares a backbone yet still separates detection and description into distinct decoder branches, [D2-Net (Dusmanu et al., 2019)](https://arxiv.org/abs/1905.03561) performs detection and description simultaneously from a single CNN feature map.
 
-Starting from an intermediate VGG16 feature tensor $\mathbf{F} \in \mathbb{R}^{H \times W \times C}$, D2-Net selects keypoints where a channel achieves both a spatial local maximum and a channel-wise peak (followed by spatial NMS), and directly takes the $C$-dimensional vector at that location as its descriptor. Because those deeper CNN activations encode broader semantic context, D2-Net holds up remarkably well across drastic day-to-night or seasonal appearance changes. The trade-off is spatial precision: detection repeatability can trail SuperPoint, and because the feature map sits at 1/4 of the input resolution, raw localization is quantized to that grid until the paper's local refinement step recovers sub-pixel coordinates.
+Starting from an intermediate VGG16 feature tensor $\mathbf{F} \in \mathbb{R}^{H \times W \times C}$, D2-Net uses the same tensor for both steps:
+
+- **Detection**: At each spatial location, select a keypoint if its peak channel is both a channel-wise maximum and a spatial local maximum (followed by spatial NMS).
+- **Description**: Take the $C$-dimensional vector at that location directly as the descriptor.
+
+Because deeper CNN activations encode high-level semantic context, D2-Net holds up even under drastic day-to-night appearance shifts; the authors reported state-of-the-art localization results on the Aachen Day-Night and InLoc benchmarks at publication. However, because the feature map sits at 1/4 of the input resolution, raw localization is quantized to that grid, which the paper addresses through a local refinement step to recover sub-pixel coordinates.
 
 ### 5.5.3 R2D2 (2019): Reliable and Repeatable Detector-Descriptor
 
@@ -578,20 +587,17 @@ Analyzing both SuperPoint and D2-Net, [R2D2 (Revaud et al., 2019)](https://arxiv
 
 ### 5.5.4 DISK (2020)
 
-Even with reliability scores, training detectors via proxy repeatability objectives leaves a gap between what the network optimizes and what downstream pose estimation actually wants: accurate matches. [DISK (Tyszkiewicz et al., 2020)](https://arxiv.org/abs/2006.13566) closes that gap by framing keypoint extraction through **reinforcement learning**—sampling feature detections probabilistically and rewarding pairs that produce correct geometric matches while penalizing false ones, thereby optimizing detection and matching end-to-end.
+Even with reliability scores, training detectors via proxy repeatability objectives leaves a gap between what the network optimizes and what downstream pose estimation actually wants: accurate matches. [DISK (Tyszkiewicz et al., 2020)](https://arxiv.org/abs/2006.13566) closes that gap by framing keypoint extraction through **reinforcement learning** (policy gradient), sampling feature detections probabilistically and rewarding pairs that produce correct geometric matches while penalizing false ones, thereby optimizing detection and matching end-to-end.
 
-### 5.5.5 Advantages Over Traditional Methods: Improved Illumination/Viewpoint Invariance
+### 5.5.5 When Learning-Based Features Outperform Traditional Methods
 
-Across challenging visual regimes, learned local features address the specific failure modes that trip up gradient-based pipelines:
+The table below summarizes a representative case where learned features improve over classical methods, grounded in the Aachen Day-Night experiment of the D2-Net paper (§5.5.2). That paper did not run direct head-to-head comparisons between the two camps under wide viewpoint changes, repetitive patterns, or motion blur.
 
 | Scenario | SIFT/ORB Limitations | SuperPoint/D2-Net Improvements |
 |---------|-------------|---------------------|
 | Extreme illumination change (day-night) | DoG/gradient-based detection fails | Learned features capture high-level structures |
-| Wide viewpoint change | Limitations of affine approximation | Viewpoint invariance learned from large training data |
-| Repetitive patterns | Similar descriptors lead to ambiguous matches | Context information captured for discrimination |
-| Motion blur | Weakened gradients → detection failure | CNN learns robustness to blur |
 
-That generalization is not free, however: learned detectors and descriptors inherit the biases of their training distributions and can falter in out-of-domain settings such as underwater imagery or extraterrestrial terrain. Even more importantly, better local descriptors alone still leave the matching stage blind to spatial layout—a limitation that motivated learning the matcher itself.
+That generalization is not free, however: learned detectors and descriptors depend strongly on their training data distribution and can drop sharply in out-of-domain settings such as underwater imagery, infrared sensors, or extreme aerial viewpoints. Even with learned local descriptors, pairing them solely via nearest-neighbor search and ratio tests leaves the matching stage blind to global spatial layout.
 
 ---
 
@@ -599,11 +605,11 @@ That generalization is not free, however: learned detectors and descriptors inhe
 
 ### 5.6.1 SuperGlue (2020): Attention-Based Matching
 
-Classical nearest-neighbor matching compares each descriptor independently, ignoring where keypoints sit relative to one another. Under repetitive windows or texture shifts, two patches can look identical locally even when their surrounding geometric constellation makes the true pairing obvious. [Sarlin et al. (2020)](https://arxiv.org/abs/1911.11763) introduced SuperGlue to replace hand-crafted nearest-neighbor heuristics and ratio tests with a **graph neural network, alternating attention, and differentiable optimal transport** that solves matching and outlier rejection jointly.
+Classical nearest-neighbor matching compares each descriptor independently, ignoring where keypoints sit relative to one another. Under repetitive windows or texture shifts, two patches can look identical locally even when their surrounding geometric constellation makes the true pairing obvious. [Sarlin et al. (2020)](https://arxiv.org/abs/1911.11763) introduced **SuperGlue** to replace hand-crafted nearest-neighbor heuristics and ratio tests with a graph neural network, alternating attention, and differentiable optimal transport that solves matching and outlier rejection jointly.
 
 #### Problem Definition: Partial Assignment
 
-Given two sets of keypoints and descriptors $\mathcal{A} = \{(\mathbf{p}_i, \mathbf{d}_i)\}_{i=1}^{N}$ and $\mathcal{B} = \{(\mathbf{p}_j, \mathbf{d}_j)\}_{j=1}^{M}$, many keypoints in one image are occluded or outside the field of view in the other, meaning **not every keypoint has a valid match**. SuperGlue models this partial assignment cleanly by augmenting the matching matrix with an extra "dustbin" row and column that absorb unmatchable points.
+Given two sets of keypoints and descriptors $\mathcal{A} = \{(\mathbf{p}_i, \mathbf{d}_i)\}_{i=1}^{N}$ and $\mathcal{B} = \{(\mathbf{p}_j, \mathbf{d}_j)\}_{j=1}^{M}$, many keypoints in one image are occluded or outside the field of view in the other, meaning not every keypoint has a valid match. SuperGlue models this **partial assignment** cleanly by augmenting the matching matrix with an extra "dustbin" row and column that absorb unmatchable points.
 
 #### Keypoint Encoder
 
@@ -615,7 +621,7 @@ $$\mathbf{f}_i^{(0)} = \mathbf{d}_i + \text{MLP}_{\text{enc}}([\mathbf{p}_i, c_i
 
 Treating keypoints as nodes of a complete graph, SuperGlue alternates two types of attention across $L$ layers ($L=9$ in the paper) to progressively refine feature representations:
 
-- **Self-Attention (intra-image)** aggregates spatial and visual context among keypoints within the *same* image—encoding structural cues such as collinear building corners or coplanar facades:
+- **Self-Attention (intra-image)** aggregates spatial and visual context among keypoints within the *same* image, encoding structural cues such as collinear building corners or coplanar facades:
 
 $$\text{message}_i^{\text{self}} = \sum_{j \in \mathcal{A}} \text{softmax}\left(\frac{\mathbf{q}_i^\top \mathbf{k}_j}{\sqrt{d}}\right) \mathbf{v}_j$$
 
@@ -659,29 +665,35 @@ matches_path = match_features.main(match_conf, pairs_path, feature_conf['output'
 
 #### Position in the Technical Lineage
 
-Where SuperPoint learned detection and description, SuperGlue **learned the matching stage itself**, completing the deep-learning replacement of all three stages of the classical detect-then-describe-then-match pipeline. Still, two practical hurdles remained: SuperGlue was computationally expensive on large keypoint sets, and it remained chained to a fixed keypoint detector—limitations tackled respectively by LightGlue and detector-free transformers.
+Where SuperPoint learned detection and description, SuperGlue learned the matching stage itself, completing the deep-learning replacement of all three stages of the classical detect-then-describe-then-match pipeline. Still, two practical hurdles remained: SuperGlue was computationally expensive on large keypoint sets, and it remained chained to a fixed keypoint detector. LightGlue and detector-free transformers tackle those two limitations in turn.
 
 ### 5.6.2 LightGlue (2023): Making SuperGlue Efficient
 
-[Lindenberger et al. (2023)](https://arxiv.org/abs/2306.13643) revisited SuperGlue's architecture and asked why an easy, high-overlap image pair should pay the same compute bill as an extreme wide-baseline pair. By introducing **adaptive computation**, LightGlue achieves accuracy comparable to SuperGlue while delivering an average 3–5× speedup in the authors' evaluation, with the exact gain varying by keypoint count and hardware.
+[Lindenberger et al. (2023)](https://arxiv.org/abs/2306.13643) revisited SuperGlue's architecture and asked why an easy, high-overlap image pair should pay the same compute bill as an extreme wide-baseline pair. By introducing **adaptive computation**, LightGlue matches SuperGlue's accuracy while adjusting computational effort to pair difficulty.
 
 #### Diagnosis of SuperGlue's Problems
 
-Two bottlenecks slowed SuperGlue down: its public configuration always executes all 9 GNN layers and full Sinkhorn normalization regardless of scene difficulty, and every layer incurs $O(N^2)$ attention cost over all $N$ keypoints—causing runtime to balloon rapidly as keypoint counts rise.
+Two bottlenecks slowed SuperGlue down. First, its public configuration always executes all 9 GNN layers and 100 Sinkhorn iterations regardless of scene difficulty. Second, every layer incurs $O(N^2)$ attention cost over all $N$ keypoints, causing runtime to climb rapidly as keypoint counts rise.
 
 #### Key Improvements: Adaptive Depth & Width
 
 LightGlue attacks both bottlenecks together while simplifying the assignment head:
 
-- **Adaptive Depth (early layer exit)**: After each attention layer, a lightweight MLP predicts per-point confidence. When enough points are already confident, inference stops early—for example, in Figure 2 of the paper, an easy pair exits after 3 layers while a difficult pair runs 8 of the 9 layers.
+- **Adaptive Depth (early layer exit)**: After each attention layer, a lightweight MLP predicts per-point confidence. When enough points are already confident, inference stops early; in Figure 2 of the paper, for example, an easy pair exits after 3 layers while a difficult pair runs 8 of the 9 layers.
 - **Adaptive Width (keypoint pruning)**: Keypoints predicted to be unmatchable with high confidence are dropped from intermediate layers, progressively shrinking the $O(N^2)$ attention sequence length in deeper layers.
-- **Removing Sinkhorn**: Rather than iterating Sinkhorn optimal transport, LightGlue computes assignment probabilities directly via **dual-softmax** plus a mutual nearest-neighbor check (with the accuracy trade-off depending on dataset and configuration):
+- **Removing Sinkhorn**: Rather than iterating Sinkhorn optimal transport, LightGlue computes assignment probabilities directly via **dual-softmax** plus a mutual nearest-neighbor check:
 
 $$P_{ij} = \text{softmax}_j(S_{ij}) \cdot \text{softmax}_i(S_{ij})$$
 
+In the paper's formulation, this product is multiplied by the per-point matchability scores $\sigma_i \sigma_j$ to suppress unmatchable points.
+
 #### Training Strategy
 
-During training, LightGlue disables early exit and runs the full 9-layer stack with **deep supervision** applied at every intermediate layer so that early predictions remain well calibrated for test-time exit. It is trained as a drop-in matcher across multiple local extractors including SuperPoint, DISK, and ALIKED, delivering an average **3–5×** speedup in the authors' benchmarks (and even larger gains on easy pairs, depending on keypoint count and hardware). In Kornia, pairing SuperPoint outputs with LightGlue requires just a few lines:
+During training, LightGlue disables early exit and runs the full 9-layer stack with **deep supervision** applied at every intermediate layer so early predictions remain well calibrated for test-time exit. It also supports multiple local extractors, including SuperPoint, DISK, and ALIKED.
+
+**Performance**: In the authors' evaluation, LightGlue matches SuperGlue's accuracy while delivering 2.5× higher throughput in the default configuration. When paired with efficient self-attention implementations such as FlashAttention, throughput reaches up to 4×, with larger gains on easy pairs depending on keypoint count and GPU hardware.
+
+In Kornia, passing `features='superpoint'` pairs LightGlue directly with SuperPoint outputs:
 
 ```python
 # LightGlue usage example (kornia / hloc)
@@ -698,7 +710,7 @@ with torch.no_grad():
     # matches['scores']: (K,) — match confidence
 ```
 
-### 5.6.3 Technical Flow: Deep-Learning Replacement of the Separated Detect → Describe → Match Pipeline
+### 5.6.3 The Detect → Describe → Match Pipeline and Learning-Based Methods
 
 The evolution from SIFT to LightGlue shows how deep networks replaced each stage of the classical three-step architecture one piece at a time:
 
@@ -711,7 +723,7 @@ SuperPoint detect+describe → SuperGlue attention matching → LightGlue effici
     (2018)                       (2020)                        (2023)
 ```
 
-Keeping the three stages modular makes pipelines easy to inspect and swap, yet leaves one fundamental single point of failure: if the detector fails to fire on repeatable keypoints in the first place, even the strongest matcher has nothing to work with. Detector-free methods overcome that bottleneck by removing the detector altogether (→ §5.7).
+Keeping the three stages modular makes pipelines easy to inspect and swap, yet leaves one fundamental single point of failure. If the detector fails to fire on repeatable keypoints in the first place, even the strongest matcher has nothing to work with. Detector-free methods overcome that bottleneck by removing the detector altogether (→ §5.7).
 
 ---
 
@@ -719,44 +731,43 @@ Keeping the three stages modular makes pipelines easy to inspect and swap, yet l
 
 ### 5.7.1 Why Detector-Free Is Needed
 
-In any detect-then-match pipeline, **matching stops before it even begins if the detector fails to fire on repeatable points**. That failure happens precisely in the scenes robotics encounters most often:
+In any detect-then-match pipeline, matching stops before it even begins if the detector fails to fire on repeatable points. That failure happens precisely in three challenging regimes:
 
 - **Textureless regions**: Painted walls, concrete floors, or overcast skies lack crisp intensity gradients, leaving corner and blob detectors empty-handed.
 - **Repetitive patterns**: Tile grids and office facades yield plenty of detections, yet every local patch looks identical without global context.
 - **Wide viewpoint changes**: Under extreme perspective shifts, local image patches warp beyond recognition.
 
-Detector-free methods drop the keypoint detector altogether and **treat every spatial position in the image grid as a potential match candidate**, letting global context decide which regions correspond.
+Detector-free methods drop the keypoint detector altogether and treat every spatial position in the image grid as a potential match candidate, letting global context decide which regions correspond.
 
 ### 5.7.2 LoFTR (2021): Coarse-to-Fine Transformer Matching
 
-Proposed by [Sun et al. (2021)](https://arxiv.org/abs/2104.00680), LoFTR replaces explicit keypoint extraction with **a coarse-to-fine transformer that finds dense correspondences across raw feature maps**.
+Proposed by [Sun et al. (2021)](https://arxiv.org/abs/2104.00680), **LoFTR** replaces explicit keypoint extraction with a coarse-to-fine transformer that finds dense correspondences across raw feature maps.
 
 #### Architecture
 
 LoFTR splits dense matching into three stages so it can reason globally without drowning in full-resolution pixel pairs:
 
 1. **Local Feature CNN**: A ResNet-18 Feature Pyramid Network (FPN) extracts both coarse feature maps (at 1/8 resolution) and fine feature maps (at 1/2 resolution) from each image.
-2. **Coarse-Level Matching (Transformer)**: The 1/8 feature maps are flattened into 1D token sequences augmented with sinusoidal positional encodings so spatial layout survives flattening. A transformer stack alternates self-attention and cross-attention $N$ times (typically 4), letting every coarse patch gather context within its own image and across the other view. Inner products of the refined features fill a score matrix, and **dual-softmax** converts it into mutual confidence scores:
+2. **Coarse-Level Matching (Transformer)**: The 1/8 feature maps are flattened into 1D token sequences augmented with sinusoidal positional encodings so spatial layout survives flattening. A transformer stack alternates self-attention and cross-attention $N$ times (4 in the paper), letting every coarse patch gather context within its own image and across the other view. Inner products of the refined features fill a score matrix, and **dual-softmax** converts it into mutual confidence scores:
 
 $$P_{ij} = \text{softmax}_j(\mathbf{f}_i^A \cdot \mathbf{f}_j^B) \cdot \text{softmax}_i(\mathbf{f}_i^A \cdot \mathbf{f}_j^B)$$
 
 Thresholding and a mutual nearest-neighbor check select confident coarse correspondences.
 
-3. **Fine-Level Refinement**: Centered on each coarse match, LoFTR crops a $w \times w$ window (typically 5×5) from the 1/2-resolution feature maps, applies local cross-attention correlation, and regresses a **sub-pixel-accurate** match position.
+3. **Fine-Level Refinement**: Centered on each coarse match, LoFTR crops a $w \times w$ window (5×5 in the paper) from the 1/2-resolution feature maps, applies local cross-attention correlation, and regresses a sub-pixel match position.
 
 #### Linear Transformer
 
-Running standard scaled dot-product attention over a flattened 2D feature map of $N$ tokens scales quadratically as $O(N^2)$—already prohibitive at even modest image sizes. To make dense coarse attention tractable, LoFTR replaces standard softmax attention with **kernel-based linear attention**:
+Running standard scaled dot-product attention over a flattened 2D feature map of $N$ tokens scales quadratically as $O(N^2)$, which becomes prohibitive at even modest image sizes. To make dense coarse attention tractable, LoFTR replaces standard softmax attention with kernel-based **linear attention**:
 
-Standard attention: $O(N^2)$, $\text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}(\mathbf{Q}\mathbf{K}^\top / \sqrt{d}) \mathbf{V}$
+- **Standard attention** ($O(N^2)$): $\text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}(\mathbf{Q}\mathbf{K}^\top / \sqrt{d}) \mathbf{V}$
+- **Linear attention** ($O(N)$): $\text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \phi(\mathbf{Q})(\phi(\mathbf{K})^\top \mathbf{V})$
 
-Linear attention: $O(N)$, $\text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \phi(\mathbf{Q})(\phi(\mathbf{K})^\top \mathbf{V})$
-
-Using an ELU-based feature map $\phi$ lets us reassociate the matrix product so $\phi(\mathbf{K})^\top \mathbf{V}$ is computed once in $O(N)$ time rather than forming the full $N \times N$ attention matrix. That speedup comes with a trade-off: smoothing attention through a kernel softens its ability to focus sharply on fine spatial details—the exact weakness that QuadTree Attention and ASpanFormer subsequently addressed by altering attention structure.
+Using an ELU-based kernel $\phi(\cdot) = \text{elu}(\cdot)+1$ lets us reassociate the matrix product so $\phi(\mathbf{K})^\top \mathbf{V}$ is computed once in $O(N)$ time rather than forming the full $N \times N$ attention matrix. That speedup comes with a trade-off: smoothing attention through a kernel softens its ability to focus sharply on fine spatial details.
 
 #### Training
 
-LoFTR is trained end-to-end on ScanNet (indoor) and MegaDepth (outdoor) using ground-truth correspondences projected from known camera poses and depth maps, combining a cross-entropy loss on the coarse assignment matrix with an L2 regression loss on the fine sub-pixel offsets. In Kornia, running pretrained outdoor LoFTR takes only a few lines:
+LoFTR is trained end-to-end on ScanNet (indoor) and MegaDepth (outdoor) using ground-truth correspondences projected from known camera poses and depth maps, combining a cross-entropy loss on the coarse assignment matrix with an L2 regression loss on the fine sub-pixel offsets. In Kornia, pretrained outdoor LoFTR extracts dense correspondences directly from grayscale image pairs:
 
 ```python
 # LoFTR usage example (kornia)
@@ -783,52 +794,47 @@ LoFTR severed the dependency on an upfront detector that still constrained Super
 
 ### 5.7.3 QuadTree Attention: Making LoFTR Efficient
 
-Even with linear attention, flattening an entire coarse feature map limits spatial resolution and blurs sharp local peaks. QuadTree Attention (Tang et al., 2022) restores sharper focus by organizing cross-attention hierarchically:
+Because LoFTR's coarse transformer flattens every image position into a single sequence, matching densely at higher resolutions rapidly inflates the token length. **QuadTree Attention** (Tang et al., ICLR 2022) avoids computing attention all at once by narrowing attention hierarchically like a pyramid:
 
 1. Compute full attention across all tokens at the coarsest scale.
 2. Retain only the top-scoring regions that show strong correspondence evidence.
-3. Refine attention at the next finer resolution strictly inside those selected quadrants.
-4. Repeat down the pyramid so computation concentrates on plausible regions.
+3. Refine attention at the next finer resolution strictly inside those selected regions.
+4. Repeat down the pyramid to prune branches to the finest resolution.
 
-Compared against standard $O(N^2)$ attention, QuadTree Attention cuts asymptotic complexity to $O(N)$ while keeping fine-grained selectivity; relative to LoFTR's already-$O(N)$ linear attention, the authors report higher matching accuracy at comparable runtime cost.
+This hierarchical pruning brings the $O(N^2)$ cost of standard attention down to $O(N)$. Compared with LoFTR's already-$O(N)$ linear attention, the authors highlight higher accuracy at a comparable computational budget by preserving exact softmax attention without kernel approximation.
 
 ### 5.7.4 ASpanFormer (2022): Adaptive Span Attention
 
-ASpanFormer (Chen et al., 2022) tackled a complementary flaw in LoFTR: **should every pixel attend over the exact same spatial neighborhood?** Using estimated flow uncertainty, ASpanFormer adapts its **attention span** per location—tightening around a narrow local window in texture-rich regions for crisp localization, while widening across broad context in textureless regions so nearby structures can disambiguate blank walls. This adaptive focus mitigates LoFTR's accuracy drop across low-texture surfaces.
+**ASpanFormer** (Chen et al., ECCV 2022) noted that not every image location needs to attend over the same spatial neighborhood. Using estimated initial flow and its uncertainty, ASpanFormer adapts its **attention span** at each location. It tightens around a narrow local window in texture-rich regions for crisp localization, and widens across broad context in textureless regions so nearby structures disambiguate blank surfaces. This adaptive span improves both accuracy and efficiency.
 
 ### 5.7.5 RoMa (2024): DINOv2 + Dense Matching
 
-While LoFTR, QuadTree Attention, and ASpanFormer trained their convolutional backbones from scratch on geometry datasets, [Edstedt et al. (2024)](https://arxiv.org/abs/2305.15404) took a qualitatively different leap in RoMa by pairing **frozen foundation-model features** with **probabilistic dense warp regression**.
+While the LoFTR family trained both convolutional backbones and matching transformers from scratch on matching datasets, [Edstedt et al. (2024)](https://arxiv.org/abs/2305.15404) introduced **RoMa**, which incorporates the large-scale pretrained vision foundation model **DINOv2** to improve dense matching.
 
 #### Leveraging a Foundation Model
 
-Instead of training a feature extractor solely on matching pairs, RoMa **adopts a pretrained, frozen DINOv2 ViT-Large backbone**. Trained via large-scale self-supervised learning on diverse imagery, DINOv2 supplies rich semantic and geometric representations that hold up under drastic viewpoint, weather, and seasonal shifts, leaving RoMa to learn only the cross-view matching and refinement heads on top.
+Instead of training a feature extractor solely on matching pairs, RoMa uses a pretrained, frozen DINOv2 ViT-Large backbone for coarse feature extraction. Trained via large-scale self-supervised learning on diverse imagery, DINOv2 supplies general visual representations that hold up under drastic viewpoint, illumination, and appearance shifts far better than local CNN features trained from scratch on limited matching datasets. Because DINOv2 feature maps are spatially coarse, however, RoMa delegates broad correspondence reasoning to DINOv2 while assigning fine pixel localization to separate CNN features.
 
 #### Architecture
 
-RoMa pairs coarse semantic reasoning with fine geometric precision in four tightly linked components:
-
-1. **Frozen DINOv2 Backbone**: Extracts dense patch descriptors at 1/14 input resolution from a frozen DINOv2 ViT-Large.
-2. **Coarse Matching (Warp Estimation)**: A transformer decoder applies cross-attention over the DINOv2 tokens, and rather than regressing a single deterministic point in image B for each location in image A, predicts a multimodal **probability distribution**:
+1. **Frozen DINOv2 Backbone**: Extracts dense patch features at 1/14 input resolution from a frozen DINOv2 ViT-Large.
+2. **Coarse Matching (Warp Estimation)**: A transformer match decoder on top of the DINOv2 features predicts, for each position in image A, a multimodal probability distribution (Gaussian mixture) over anchor locations in image B rather than a single deterministic coordinate:
 
 $$p(\mathbf{x}_B | \mathbf{x}_A) = \sum_{k} w_k \mathcal{N}(\mathbf{x}_B; \mu_k, \Sigma_k)$$
 
-Representing correspondences as a mixture distribution explicitly captures multimodal ambiguity on symmetric or repetitive surfaces.
+Predicting a probability distribution rather than a single point captures multimodal ambiguity on symmetric or repetitive surfaces without collapsing competing candidates.
+3. **Fine Matching (Iterative Refinement)**: Starting from the coarse warp field, high-resolution fine features extracted by a VGG19 CNN iteratively refine correspondence positions across increasing resolutions by computing local correlations around the previous warp and predicting residual offsets.
+4. **Certainty Estimation**: Alongside the warp field, the network outputs a pixel-wise certainty score so downstream pose estimation can select only high-certainty correspondences.
 
-3. **Fine Matching (Iterative Refinement)**: Starting from the coarse warp field, dedicated CNN fine features iteratively refine the displacement across increasing resolutions by computing local correlations and predicting residual updates—echoing RAFT's recurrent refinement philosophy, adapted from optical flow to wide-baseline dense warp.
-4. **Certainty Estimation**: Alongside the warp field, the network outputs a pixel-wise certainty score so downstream RANSAC or pose solvers can sample only reliable correspondences.
+#### Loss Functions: Regression-by-Classification and Robust Regression
 
-#### Robust Regression
-
-Instead of penalizing coordinate errors with an unweighted L2 loss, RoMa trains the warp distribution by minimizing the **negative log-likelihood** of the ground-truth target $\mathbf{x}_B^*$:
+RoMa does not regress coordinates directly with a plain L2 loss. The coarse stage uses a classification loss (regression-by-classification) that predicts which anchor class contains the ground-truth target, while the fine stage applies a robust regression loss so occasional large errors do not destabilize training. The coarse classification loss takes the form:
 
 $$L = -\sum_{(\mathbf{x}_A, \mathbf{x}_B^*)} \log p(\mathbf{x}_B^* | \mathbf{x}_A)$$
 
-Predicting a full distribution allows uncertain regions to spread probability mass rather than skewing a single deterministic point. How robust that loss is to noisy or occluded ground truth still depends on the chosen distribution family: light-tailed Gaussians still penalize large errors quadratically, so curbing extreme outliers requires heavy-tailed distributions, an explicit outlier component, or discretizing regression into classification bins.
-
 #### Performance
 
-Across relative-pose benchmarks in the RoMa paper, the model outperforms the tested LoFTR- and ASpanFormer-family baselines on MegaDepth and ScanNet (with margins depending on dataset and angular threshold), and stands out on extreme wide-baseline and appearance changes with a reported 36% relative improvement on WxBS. Using the `romatch` package, running dense matching and sampling high-certainty pairs takes only a few lines:
+Across relative-pose benchmarks in the RoMa paper, the model outperforms the tested LoFTR- and ASpanFormer-family baselines on MegaDepth and ScanNet, and reports a 36% relative improvement on WxBS under extreme viewpoint and appearance changes. Using the `romatch` package, RoMa computes full-image `warp` and `certainty` maps and samples high-confidence pairs:
 
 ```python
 # RoMa usage example
@@ -849,33 +855,27 @@ matches, certainty_scores = roma_model.sample(
 # matches: (K, 4) — [x0, y0, x1, y1] normalized coordinates
 ```
 
-#### Position in the Technical Lineage
+### 5.7.6 3D-Aware Dense Matching
 
-RoMa fuses two major ideas—**foundation-model representations** (freezing DINOv2 rather than learning features from scratch) and **probabilistic warp modeling** (predicting uncertainty-aware distributions instead of single coordinates)—effectively uniting LoFTR's detector-free transformer matching, RAFT's iterative refinement, and large-scale self-supervised visual priors.
+More recent work reverses the long-standing order of matching 2D pixels first and reconstructing 3D afterward via triangulation or epipolar geometry, instead predicting 3D geometry directly from images and reading correspondences off the result:
 
-### 5.7.6 Recent Developments: 3D-Aware Dense Matching (2024-2025)
-
-Up through RoMa, dense matchers still followed a strictly 2D-first mindset: match pixels in image space, then triangulate 3D geometry afterward. Between 2024 and 2025, a new wave of architectures inverted that pipeline by **predicting 3D structure directly in a feed-forward pass and treating 2D correspondences as a byproduct**:
-
-- **DUSt3R (Wang et al., 2024)**: [DUSt3R](https://arxiv.org/abs/2312.14132) takes an uncalibrated image pair with no known poses and directly regresses aligned 3D pointmaps in a shared coordinate frame. Rather than matching in 2D first and reconstructing later, correspondences fall straight out of nearest-neighbor or reciprocal lookup in the predicted 3D pointmaps.
-- **MASt3R (Leroy et al., 2024)**: [MASt3R](https://arxiv.org/abs/2406.09756) augments DUSt3R with a dense local-feature head trained specifically for metric correspondence, reporting a 30-percentage-point VCRE AUC gain over the prior baseline under the paper's map-free localization protocol.
-- **VGGT (Wang et al., 2025)**: [VGGT](https://arxiv.org/abs/2503.11651) (Visual Geometry Grounded Transformer), winner of the CVPR 2025 Best Paper award, scales feed-forward 3D inference to one or more views in a single pass—simultaneously predicting camera parameters, depth maps, 3D pointmaps, and 3D point tracks. Under its reported evaluation settings, VGGT reconstructs scenes in under a second and outperforms tested methods that rely on downstream geometric optimization.
-
-Together, DUSt3R, MASt3R, and VGGT mark a conceptual shift: instead of asking "which 2D pixels match?" and hoping 3D geometry follows, modern networks solve the 3D scene directly and read correspondences off the resulting geometry.
+- **DUSt3R (Wang et al., 2024)**: [DUSt3R](https://arxiv.org/abs/2312.14132) takes an uncalibrated image pair with no known poses and directly regresses aligned 3D pointmaps in a shared coordinate frame. Rather than matching in 2D first and reconstructing later, correspondences are read off as nearest-neighbor pairs in the predicted 3D space.
+- **MASt3R (Leroy et al., 2024)**: [MASt3R](https://arxiv.org/abs/2406.09756) augments DUSt3R with a dense local-feature head to sharpen matching precision, reporting a 30-percentage-point (absolute) VCRE AUC gain over the prior state of the art on the Map-free localization benchmark.
+- **VGGT (Wang et al., 2025)**: [VGGT](https://arxiv.org/abs/2503.11651) (Visual Geometry Grounded Transformer) won the CVPR 2025 Best Paper award. It processes anywhere from a single image to sequences of hundreds of frames in one feed-forward pass, simultaneously predicting camera parameters, pointmaps, depth maps, and 3D point tracks. Under its evaluation settings, VGGT reconstructs scenes in under a second while outperforming tested methods that rely on downstream optimization.
 
 ---
 
 ## 5.8 3D-3D Correspondence
 
-Alongside 2D image matching, a parallel branch of research addresses **finding correspondences directly between 3D point clouds**. Whenever a robot aligns consecutive LiDAR scans, merges maps from multiple sessions, or verifies a loop closure in 3D geometry, it faces the 3D-3D correspondence problem—where points carry coordinates and surface normals rather than rich RGB texture.
+Alongside 2D image matching, a parallel branch of research addresses finding correspondences directly between 3D point clouds. Whenever a robot aligns consecutive LiDAR scans, merges maps from multiple sessions, or verifies a loop closure in 3D geometry, it faces the 3D-3D correspondence problem, where points carry coordinates and surface normals rather than rich RGB texture.
 
 ### 5.8.1 FPFH (Fast Point Feature Histograms)
 
-Proposed by [Rusu et al. (2009)](https://ieeexplore.ieee.org/document/5152473), FPFH is a classic handcrafted 3D descriptor that **summarizes local surface curvature and normal geometry around a point as an SE(3)-invariant histogram**.
+Proposed by [Rusu et al. (2009)](https://ieeexplore.ieee.org/document/5152473), FPFH is a classic handcrafted 3D descriptor that summarizes local surface curvature and normal geometry around a point as an SE(3)-invariant histogram.
 
 #### SPFH (Simple Point Feature Histogram)
 
-To make the descriptor invariant to rigid 3D rotation and translation, FPFH first defines an intrinsic Darboux-style local coordinate frame $(\mathbf{u}, \mathbf{v}, \mathbf{w})$ between a query point $\mathbf{p}$ (with surface normal $\mathbf{n}_p$) and each neighbor $\mathbf{p}_k$ (with normal $\mathbf{n}_k$ and displacement $\mathbf{d} = \mathbf{p}_k - \mathbf{p}$):
+To make the descriptor invariant to rigid 3D rotation and translation, FPFH builds an intrinsic Darboux-style local coordinate frame $(\mathbf{u}, \mathbf{v}, \mathbf{w})$ between a query point $\mathbf{p}$ and each neighbor $\mathbf{p}_k$. Given surface normals $\mathbf{n}_p, \mathbf{n}_k$ and displacement $\mathbf{d} = \mathbf{p}_k - \mathbf{p}$, the frame axes are:
 
 $$\mathbf{u} = \mathbf{n}_p$$
 $$\mathbf{v} = \mathbf{u} \times \frac{\mathbf{d}}{\|\mathbf{d}\|}$$
@@ -893,7 +893,7 @@ The original Point Feature Histogram (PFH) evaluated angular triplets across *ev
 
 $$\text{FPFH}(\mathbf{p}) = \text{SPFH}(\mathbf{p}) + \frac{1}{k} \sum_{i=1}^{k} \frac{1}{w_i} \text{SPFH}(\mathbf{p}_i)$$
 
-With 11 bins per angle, FPFH produces a compact 33-dimensional descriptor (3 angles × 11 bins). In Open3D, computing normals and FPFH descriptors takes only a few lines:
+With 11 bins per angle, FPFH produces a compact 33-dimensional descriptor (3 angles × 11 bins). In Open3D, `compute_fpfh_feature` computes these descriptors after estimating surface normals:
 
 ```python
 import open3d as o3d
@@ -911,23 +911,29 @@ fpfh = o3d.pipelines.registration.compute_fpfh_feature(
 
 ### 5.8.2 3DMatch (2017): The Beginning of Learned 3D Descriptors
 
-Just as SIFT eventually gave way to learned 2D descriptors, handcrafted surface histograms struggled with noisy, sparse, or partially occluded scans. [Zeng et al. (2017)](https://arxiv.org/abs/1603.08182) ushered in learned 3D features with **3DMatch**, mining training correspondences automatically from RGB-D reconstructions across 62 indoor scenes, feeding local 3D Truncated Distance Function (TDF) voxel volumes into a 3D CNN, and outputting a 512-dimensional local descriptor. Beyond the network itself, its **3DMatch Benchmark** became the standard proving ground for 3D registration research.
+Handcrafted surface histograms are sensitive to normal estimation noise, motivating learned 3D descriptors. [Zeng et al. (2017)](https://arxiv.org/abs/1603.08182) introduced **3DMatch**, training a 3D CNN on correspondences mined automatically from RGB-D reconstructions across 62 indoor scenes:
+
+- **Training data**: Correspondence pairs extracted automatically from 62 indoor RGB-D reconstructions.
+- **Architecture**: A 3D CNN operating on local 3D Truncated Distance Function (TDF) voxel grids.
+- **Output**: A 512-dimensional local descriptor.
+
+The accompanying **3DMatch Benchmark** subsequently became a standard evaluation suite for 3D registration research.
 
 ### 5.8.3 FCGF (Fully Convolutional Geometric Features, 2019)
 
-Processing a separate 3D voxel patch around every keypoint made 3DMatch slow on dense scans. [Choy et al. (2019)](https://arxiv.org/abs/1904.09793) solved that bottleneck in FCGF by switching to **sparse 3D convolutions**, extracting compact 32-dimensional descriptors for an entire point cloud in a single fully convolutional pass. Under the paper's implementation, hardware, and benchmarks, this whole-cloud design delivered major runtime speedups alongside strong registration accuracy.
+Processing a separate 3D voxel patch around every keypoint made 3DMatch slow on dense scans. [Choy et al. (2019)](https://doi.org/10.1109/ICCV.2019.00905) solved that bottleneck in **FCGF** by switching to sparse 3D convolutions, extracting compact 32-dimensional descriptors for an entire point cloud in a single forward pass. The FCGF paper reports higher feature-match recall than 3DMatch with a 16× smaller 32-dimensional descriptor and roughly 169× faster feature extraction, while noting that the compared 3DMatch runtime was measured in a different CPU environment.
 
 ### 5.8.4 Predator (2021): Overlap-Aware 3D Matching
 
-Even strong 3D descriptors fail when two scans barely overlap: extracting features uniformly across non-overlapping walls floods the matcher with unmatchable points. [Huang et al. (2021)](https://arxiv.org/abs/2011.13005) addressed this directly in Predator by **explicitly predicting where two point clouds overlap** before matching:
+Even strong 3D descriptors fail when two scans barely overlap: extracting features uniformly across non-overlapping regions floods the matcher with unmatchable points. [Huang et al. (2021)](https://arxiv.org/abs/2011.13005) addressed this directly in **Predator** by predicting where two point clouds overlap before matching:
 
 1. **Overlap attention**: Cross-attention between the two clouds estimates each point's probability of lying in the shared region.
 2. **Matchability score**: A second score filters for geometrically distinctive points within that overlap zone.
-3. **Low-overlap gains**: Focusing sampling on overlapping, salient geometry produces major improvements in challenging 10–30% overlap regimes.
+3. **Low-overlap gains**: Focusing sampling on overlapping, salient geometry yielded substantial improvements on the low-overlap (10–30%) 3DLoMatch benchmark.
 
 ### 5.8.5 GeoTransformer (2022): Geometric Transformer
 
-Traditional 3D registration still leaned heavily on RANSAC to survive false point matches, which becomes slow as point counts rise or inlier ratios collapse. [Qin et al. (2022)](https://arxiv.org/abs/2202.06688) introduced GeoTransformer to **learn rigid-transformation-invariant features and recover the 3D alignment directly without RANSAC**.
+Traditional 3D registration still leaned heavily on RANSAC to survive false point matches, which becomes slow as point counts rise or inlier ratios collapse. [Qin et al. (2022)](https://arxiv.org/abs/2202.06688) introduced **GeoTransformer** to learn rigid-transformation-invariant features inside the transformer itself and recover the 3D alignment directly without RANSAC.
 
 #### Keypoint-Free Superpoint Matching
 
@@ -949,11 +955,11 @@ $$\text{Attn}_{ij} = \frac{\mathbf{q}_i^\top \mathbf{k}_j}{\sqrt{d}} + b(\text{P
 
 #### RANSAC-Free Transformation Estimation
 
-From the matched superpoints, GeoTransformer generates local transformation candidates over small patches and selects the globally consistent rigid transform via local-to-global registration, removing the need for an external RANSAC loop. The authors report substantial speedups under their evaluation setup, though performance on differently contaminated correspondence sets still depends on the data distribution.
+From the matched superpoints, GeoTransformer generates local transformation hypotheses over neighborhood patches and selects the globally consistent rigid transform via local-to-global registration, removing the need for an external RANSAC loop. The authors report that this approach is 100× faster than RANSAC-based estimation, though whether the same robustness holds without RANSAC on field data with much higher outlier ratios requires separate verification.
 
 #### Performance
 
-On the low-overlap 3DLoMatch benchmark under the paper's evaluation protocol, GeoTransformer reports a 17-to-30 percentage-point gain in inlier ratio over compared baselines and more than 7 points of improvement in registration recall—metrics tied to that benchmark's low-overlap regime. Running inference in PyTorch produces both correspondences and the estimated $4 \times 4$ rigid transform directly:
+On the low-overlap 3DLoMatch benchmark under the paper's evaluation protocol, GeoTransformer reports a 17-to-30 percentage-point gain in inlier ratio over compared baselines and more than 7 percentage points of improvement in registration recall. Running inference in PyTorch produces both correspondences and the estimated $4 \times 4$ rigid transform directly:
 
 ```python
 # GeoTransformer usage example
@@ -975,7 +981,7 @@ output = model(src_points, ref_points, src_feats, ref_feats)
 
 ### 5.8.6 Technical Lineage of 3D-3D Correspondence
 
-Over roughly a decade, 3D point-cloud correspondence traced an arc remarkably parallel to 2D matching—progressing from handcrafted local histograms to sparse whole-cloud CNNs, overlap-aware attention, and RANSAC-free geometric transformers:
+Over roughly a decade, 3D point-cloud correspondence traced an arc parallel to 2D matching, progressing from handcrafted local histograms to sparse whole-cloud CNNs, overlap-aware attention, and RANSAC-free geometric transformers:
 
 ```
 [Handcrafted 3D Descriptors]
@@ -992,7 +998,7 @@ Predator (2021)      — overlap-aware cross-attention
 GeoTransformer (2022) — geometric invariant transformer, RANSAC-free
 ```
 
-Yet both 2D-2D and 3D-3D matching still enjoy one luxury: both inputs speak the same modality. What happens when a camera image must be matched directly against a 3D LiDAR point cloud?
+Yet both 2D-2D and 3D-3D matching still operate within a single sensor modality. What happens when a 2D camera image must be matched directly against a 3D LiDAR point cloud, where dimensionality and physical properties differ completely?
 
 ---
 
@@ -1000,7 +1006,7 @@ Yet both 2D-2D and 3D-3D matching still enjoy one luxury: both inputs speak the 
 
 ### 5.9.1 2D-3D Matching: Camera-LiDAR
 
-In multi-sensor robotics, one of the hardest correspondence problems crosses sensor boundaries altogether: **matching a 2D camera image directly against a 3D LiDAR point cloud**. Solving that link unlocks three core capabilities:
+In multi-sensor robotics, cross-modal correspondence pairs observations across different dimensions and physical sensing principles, matching a 2D camera image directly against a 3D LiDAR point cloud. Solving that link supports three core capabilities:
 
 - **Camera-LiDAR extrinsic calibration**: Identifying the same physical corners, edges, or planes in both sensors to estimate their relative 6-DOF transform.
 - **Visual localization against a LiDAR map**: Localizing an onboard camera image directly inside a pre-built 3D LiDAR map via 2D-3D PnP.
@@ -1008,7 +1014,7 @@ In multi-sensor robotics, one of the hardest correspondence problems crosses sen
 
 ### 5.9.2 Image-to-Point Cloud Matching Approaches
 
-Because images and point clouds live in fundamentally different spaces, systems bridge the gap either by projecting 3D geometry into 2D or by learning a shared latent embedding.
+Because images and point clouds live in different spaces, systems align them either by projecting 3D geometry into 2D or by learning a shared latent embedding.
 
 #### Projection-Based Approach
 
@@ -1022,30 +1028,30 @@ The calibration toolbox of Koide et al. (2023) relies on this exact recipe, rend
 
 #### Learning-Based Direct Matching
 
-An alternative line of work bypasses intermediate rendering and learns cross-modal embeddings end-to-end. **LCD (Learned Cross-Domain Descriptors)** maps 2D image patches and 3D point-cloud patches into a shared metric space, while **P2-Net (Wang et al., 2021)** directly infers pixel-to-point correspondences between raw image pixels and 3D points.
+An alternative line of work bypasses intermediate rendering and learns cross-modal embeddings end-to-end. **LCD** (Learned Cross-Domain Descriptors, Pham et al., AAAI 2020) maps 2D image patches and 3D point-cloud patches into a shared metric space. Going a step further, **P2-Net** (Wang et al., ICCV 2021) directly infers pixel-to-point correspondences between raw image pixels and 3D points without cropping patches.
 
 ### 5.9.3 Why Cross-Modal Is Difficult: The Representation Gap
 
 Four structural mismatches explain why 2D-3D cross-modal correspondence lags behind unimodal (2D-2D or 3D-3D) matching:
 
-1. **Representation heterogeneity**: Images store color or brightness on a regular 2D pixel grid, whereas LiDAR scans store irregular $(x, y, z)$ coordinates paired with sparse intensity values—leaving standard CNNs and point networks incompatible without translation.
+1. **Representation heterogeneity**: Images store color or brightness on a regular 2D pixel grid, whereas LiDAR scans store irregular $(x, y, z)$ coordinates paired with sparse intensity values, leaving standard CNNs and point networks incompatible without translation.
 2. **Information asymmetry**: Cameras capture dense photometric texture without direct depth, while LiDAR captures metric 3D geometry with almost no visual texture.
 3. **Density gap**: A camera packs millions of pixels uniformly across its field of view, whereas LiDAR emits tens to hundreds of thousands of returns whose spatial spacing thins rapidly with range.
 4. **Appearance domain gap**: The two sensors measure distinct physical quantities of the same surface. A camera records brightness shaped by ambient illumination and surface reflectance, whereas LiDAR measures active laser return intensity at a narrow infrared wavelength; neither sensor isolates true surface albedo directly.
 
-Because of this four-way gap, cross-modal matching remains less mature than unimodal pipelines. In practice, systems either bypass local appearance altogether with information-theoretic alignment (Section 5.4) or project 3D scans into synthetic 2D views so mature 2D matchers can operate.
+Because of this four-way gap, cross-modal matching remains less mature than unimodal pipelines. In practice, systems either bypass local appearance altogether with information-theoretic alignment (§5.4) or project 3D scans into synthetic 2D views so mature 2D matchers can operate.
 
 ---
 
 ## 5.10 Dense Matching & Optical Flow
 
-Up to this point, most pipelines have focused on **sparse correspondences**—whether handcrafted corners or learned keypoints—with RoMa and DUSt3R extending into wide-baseline dense warps. When consecutive video frames or stereo pairs share small, continuous motion, however, robotics often needs **dense per-pixel correspondence**, known as **optical flow** across time and **dense disparity** across calibrated stereo views.
+When viewpoint shifts between frames or stereo cameras are small, real-time VO and VIO often avoid extracting sparse descriptors on every frame. Instead, systems track where pixels move across consecutive frames (**optical flow**) or compute per-pixel depth (**dense disparity**) across rectified stereo pairs. Both tasks fall under **dense correspondence**.
 
 ### 5.10.1 Classical Optical Flow: Lucas-Kanade, Horn-Schunck
 
 #### Definition of Optical Flow
 
-Optical flow models the **apparent 2D motion of brightness patterns across consecutive frames** as a vector field over image coordinates $(x, y)$:
+**Optical flow** models the apparent 2D motion of brightness patterns across consecutive frames as a vector field over image coordinates $(x, y)$:
 
 $$\mathbf{u}(x, y) = (u(x, y), v(x, y))$$
 
@@ -1057,7 +1063,7 @@ For small displacements, taking a first-order Taylor expansion and canceling $I(
 
 $$I_x u + I_y v + I_t = 0$$
 
-where $I_x = \frac{\partial I}{\partial x}$, $I_y = \frac{\partial I}{\partial y}$, and $I_t = \frac{\partial I}{\partial t}$ are the spatial and temporal intensity derivatives. Because a single equation cannot pin down two unknowns $(u, v)$—known geometrically as the **aperture problem**, since a small window over a straight edge only sees motion perpendicular to the edge—classical algorithms add spatial constraints to solve for $(u, v)$.
+where $I_x = \frac{\partial I}{\partial x}$, $I_y = \frac{\partial I}{\partial y}$, and $I_t = \frac{\partial I}{\partial t}$ are the spatial and temporal intensity derivatives. A single equation cannot pin down two unknowns $(u, v)$. Geometrically, this is the **aperture problem**: a small window over a straight edge only sees motion perpendicular to the edge. Classical algorithms therefore add spatial constraints to solve for $(u, v)$.
 
 #### Lucas-Kanade (1981)
 
@@ -1069,9 +1075,9 @@ Writing this concisely as $\mathbf{A} \mathbf{u} = -\mathbf{b}$, the least-squar
 
 $$\begin{bmatrix} u \\ v \end{bmatrix} = (\mathbf{A}^\top \mathbf{A})^{-1} \mathbf{A}^\top (-\mathbf{b})$$
 
-Notice the matrix being inverted: $\mathbf{A}^\top \mathbf{A} = \begin{bmatrix} \sum I_x^2 & \sum I_x I_y \\ \sum I_x I_y & \sum I_y^2 \end{bmatrix}$ is algebraically identical to the Harris corner **structure tensor** $\mathbf{M}$. That connection explains why Lucas-Kanade tracking succeeds only where $\mathbf{A}^\top \mathbf{A}$ is well-conditioned—meaning corners with strong gradients in both directions—and why practical trackers select initial points with `goodFeaturesToTrack` (Shi-Tomasi/Harris corners).
+Notice the matrix being inverted: $\mathbf{A}^\top \mathbf{A} = \begin{bmatrix} \sum I_x^2 & \sum I_x I_y \\ \sum I_x I_y & \sum I_y^2 \end{bmatrix}$ is algebraically identical to the Harris corner **structure tensor** $\mathbf{M}$ from §5.2.1. That connection explains why Lucas-Kanade tracking succeeds only where $\mathbf{A}^\top \mathbf{A}$ is well-conditioned (corners with strong gradients in both directions) and why practical trackers select initial points with `goodFeaturesToTrack` (Shi-Tomasi/Harris corners).
 
-Because the first-order Taylor approximation breaks down once frame-to-frame motion exceeds a pixel or two, practical implementations run **Pyramidal Lucas-Kanade**, solving coarse-to-fine across a Gaussian image pyramid so large displacements shrink to sub-pixel steps at the coarsest level:
+Because the first-order Taylor approximation breaks down once frame-to-frame motion exceeds a pixel or two, practical implementations run **Pyramidal Lucas-Kanade** (Bouguet, 2000), solving coarse-to-fine across a Gaussian image pyramid so large displacements shrink to sub-pixel steps at the coarsest level:
 
 ```python
 # Pyramidal Lucas-Kanade (OpenCV)
@@ -1095,7 +1101,7 @@ Rather than tracking isolated corner patches, Horn and Schunck impose a **global
 
 $$E = \iint \left[ (I_x u + I_y v + I_t)^2 + \lambda^2 (\|\nabla u\|^2 + \|\nabla v\|^2) \right] dx \, dy$$
 
-The first term penalizes violations of brightness constancy, while the second penalizes sharp spatial variations in flow weighted by $\lambda$. Solving the corresponding Euler-Lagrange equations yields an iterative dense update rule across every pixel—including textureless interiors where Lucas-Kanade fails—though global quadratic smoothness tends to blur sharp motion discontinuities along foreground object boundaries.
+The first term penalizes violations of brightness constancy, while the second penalizes sharp spatial variations in flow weighted by $\lambda$. Solving the corresponding Euler-Lagrange equations yields an iterative dense update rule across every pixel, including textureless interiors where Lucas-Kanade fails, though global quadratic smoothness tends to blur sharp motion discontinuities along foreground object boundaries.
 
 ### 5.10.2 Learning-Based Optical Flow: FlowNet → RAFT → FlowFormer → UniMatch
 
@@ -1105,27 +1111,32 @@ Classical variational flow struggles whenever brightness constancy fails under s
 
 [Dosovitskiy et al. (2015)](https://arxiv.org/abs/1504.06852) demonstrated with FlowNet that an encoder-decoder CNN trained end-to-end on synthetic rendered sequences can regress dense optical flow directly from two raw images. [FlowNet 2.0 (Ilg et al., 2017)](https://arxiv.org/abs/1612.01925) subsequently cascaded multiple FlowNet modules with intermediate image warping, closing much of the accuracy gap against classical variational baselines.
 
-#### RAFT (2020): A New Standard for Optical Flow
+#### RAFT (2020)
 
-Coarse-to-fine pyramid networks suffered from a persistent blind spot: if a small, fast-moving object vanished or mismatched at the coarsest scale, finer levels could rarely recover it. [Teed & Deng (2020)](https://arxiv.org/abs/2003.12039) reshaped the field in **RAFT**—winner of the ECCV 2020 Best Paper award—by pairing an **all-pairs 4D correlation volume with recurrent ConvGRU updates** at a fixed high resolution:
+Coarse-to-fine pyramid networks suffered from a persistent blind spot: if a small, fast-moving object vanished or mismatched at the coarsest scale, finer levels could rarely recover it. [Teed & Deng (2020)](https://arxiv.org/abs/2003.12039) set a new baseline in **RAFT** (winner of the ECCV 2020 Best Paper award) by pairing an **all-pairs 4D correlation volume** with **recurrent ConvGRU updates** at a fixed high resolution:
 
 1. **Feature Encoder**: A ResNet-style CNN extracts 1/8-resolution feature maps $\mathbf{g}_1, \mathbf{g}_2 \in \mathbb{R}^{H/8 \times W/8 \times D}$ from both frames, while a separate Context Encoder extracts initial hidden states and context features from the first frame.
 2. **Correlation Volume Construction**: Rather than restricting search to a local window, RAFT evaluates the inner product between every pixel pair across the two feature maps:
 
 $$C_{ijkl} = \sum_d g_1(i, j, d) \cdot g_2(k, l, d)$$
 
-This produces a 4D correlation volume $\mathbf{C} \in \mathbb{R}^{H/8 \times W/8 \times H/8 \times W/8}$ that is average-pooled over its last two axes to form a 4-level **correlation pyramid** (strides 1, 2, 4, 8). Crucially, **multi-scale correlation lookup happens at a single 1/8 spatial resolution**, rather than stepping through a coarse-to-fine image pyramid.
-3. **Iterative Update (GRU)**: Starting from zero flow, a ConvGRU operator refines the flow field over $K$ steps: at each iteration $k$, it looks up a local neighborhood around the current estimate $\mathbf{f}^k$ across all levels of the correlation pyramid, fuses the correlation slice with current flow and context features, updates the hidden state $\mathbf{h}^k$, predicts a residual $\Delta \mathbf{f}$, and sets $\mathbf{f}^{k+1} = \mathbf{f}^k + \Delta \mathbf{f}$.
+This produces a 4D correlation volume $\mathbf{C} \in \mathbb{R}^{H/8 \times W/8 \times H/8 \times W/8}$ that is average-pooled over its last two axes to form a 4-level **correlation pyramid** (strides 1, 2, 4, 8). Flow updates remain at a single 1/8 spatial resolution while correlation values are looked up across multiple pooling scales simultaneously.
+3. **Iterative Update (GRU)**: Starting from zero flow, a ConvGRU operator refines the flow field over $K$ steps. Each iteration $k$ performs five operations:
+   1. Look up a local neighborhood around the current estimate $\mathbf{f}^k$ across all levels of the correlation pyramid.
+   2. Concatenate the retrieved correlation slice, current flow $\mathbf{f}^k$, and context features.
+   3. Update the hidden state $\mathbf{h}^k$ with the ConvGRU.
+   4. Predict a flow residual $\Delta \mathbf{f}$ from the updated hidden state.
+   5. Update the flow estimate as $\mathbf{f}^{k+1} = \mathbf{f}^k + \Delta \mathbf{f}$.
 
-The reference configuration runs 12 iterations during training and 32 on Sintel or 24 on KITTI at evaluation; while extra iterations reduced error in some paper experiments, gains are not guaranteed past convergence, so iteration budgets should be tuned against latency and validation error.
+The reference configuration runs 12 iterations during training and 32 on Sintel or 24 on KITTI at evaluation. Although extra iterations reduced error in some paper experiments, gains are not guaranteed past convergence, so iteration budgets should balance latency against validation error.
 
-**All-Pairs vs. Coarse-to-Fine**: By retaining all-pairs feature correlations and querying them across multiple pooling scales at every recurrent step, RAFT keeps large-displacement matches accessible instead of losing fast objects at coarse pyramid levels—though mismatches can still occur if local features are ambiguous or the recurrent update settles on the wrong peak.
+**All-Pairs vs. Coarse-to-Fine**: By retaining all-pairs feature correlations and querying them across multiple pooling scales at every recurrent step, RAFT keeps fast, small objects accessible instead of losing them at coarse pyramid levels (Teed & Deng, 2020, §1).
 
 **Training**: Supervision applies an L1 loss against ground-truth flow at every iteration with exponentially increasing weights on later refinements:
 
 $$L = \sum_{k=1}^{K} \gamma^{K-k} \| \mathbf{f}^k - \mathbf{f}^{gt} \|_1$$
 
-with $\gamma = 0.8$. In `torchvision`, running pretrained `raft_large` takes only a few lines:
+with $\gamma = 0.8$. Pretrained `raft_large` is built into `torchvision` and runs inference on normalized image pairs as follows:
 
 ```python
 # RAFT usage example (torchvision)
@@ -1143,19 +1154,19 @@ with torch.no_grad():
 
 #### FlowFormer (2022)
 
-[FlowFormer (Huang et al., 2022)](https://arxiv.org/abs/2203.16194) upgrades RAFT's correlation lookup by tokenizing the 4D cost volume into a compact latent cost memory with a transformer encoder, then querying that memory with a recurrent transformer decoder to report higher accuracy than RAFT.
+[FlowFormer (Huang et al., 2022)](https://arxiv.org/abs/2203.16194) tokenizes RAFT's 4D cost volume and compresses it with a transformer encoder into a **cost memory** carrying global context, which a recurrent transformer decoder queries to iteratively update optical flow. On the Sintel benchmark, the paper reports lower error than RAFT.
 
 #### UniMatch (2023)
 
-Recognizing that optical flow, rectified stereo, and two-view depth all solve dense correspondence, [Xu et al. (2023)](https://arxiv.org/abs/2211.05783) unified **optical flow, stereo matching, and depth estimation within a single transformer framework** in UniMatch, switching only the geometry of cross-view matching across tasks.
+[Xu et al. (2023)](https://arxiv.org/abs/2211.05783) introduced **UniMatch**, which unifies optical flow, stereo matching, and two-view depth estimation as dense correspondence across two views within a single architecture.
 
 ### 5.10.3 Dense Stereo: SGM → RAFT-Stereo → UniMatch
 
-In calibrated stereo rigs, epipolar rectification collapses correspondence search onto horizontal scanlines: estimating **horizontal disparity** is simply optical flow constrained to zero vertical displacement.
+In calibrated stereo rigs, epipolar rectification aligns epipolar lines with horizontal scanlines: estimating **horizontal disparity** becomes 1D matching constrained to zero vertical displacement.
 
 #### SGM (Semi-Global Matching, Hirschmuller 2005)
 
-Long the workhorse of classical real-time stereo, SGM estimates dense disparity in three deterministic stages: compute per-pixel matching costs across every candidate disparity, aggregate those costs via 1D dynamic programming along 8 (or 16) radial scanline paths, and pick the minimum aggregated cost per pixel. Along path direction $r$, the recursive path cost is:
+Long the workhorse of classical real-time stereo, **SGM** estimates dense disparity in three stages. First, it computes per-pixel matching costs across every candidate disparity. It then aggregates those costs via 1D dynamic programming along 8 (or 16) radial scanline paths, and selects the disparity with the lowest aggregated cost per pixel. Along path direction $r$, the recursive path cost is:
 
 $$L_r(p, d) = C(p, d) + \min\begin{cases} L_r(p-r, d) \\ L_r(p-r, d-1) + P_1 \\ L_r(p-r, d+1) + P_1 \\ \min_i L_r(p-r, i) + P_2 \end{cases}$$
 
@@ -1163,19 +1174,19 @@ where $P_1$ penalizes small one-pixel disparity steps along slanted surfaces and
 
 #### RAFT-Stereo (2021)
 
-RAFT-Stereo adapts RAFT directly to rectified stereo: because matching restricts itself to horizontal epipolar lines, the 4D all-pairs correlation volume collapses to a 3D volume of size $H \times W \times D$, over which a multi-level GRU refines disparity iteratively.
+**RAFT-Stereo** (Lipson et al., 3DV 2021) adapts RAFT directly to rectified stereo: because matching restricts itself to horizontal scanlines, the 4D all-pairs correlation volume collapses to a lighter **3D correlation volume**, over which a multi-scale ConvGRU refines disparity iteratively.
 
 #### Unification in UniMatch
 
-UniMatch completes the unification by sharing one transformer backbone and tailoring cross-attention correlation solely to the geometric constraint of each task:
+UniMatch completes the unification by sharing one transformer backbone and tailoring the cross-view matching range solely to the geometric constraint of each task:
 
 - **Stereo**: 1D horizontal correlation along epipolar scanlines.
 - **Flow**: 2D all-pairs correlation across unconstrained image motion.
-- **Depth**: Cross-view matching constrained by known camera poses.
+- **Depth**: 1D matching along epipolar lines over depth candidates when camera poses are known.
 
-### 5.10.4 Technical Flow: From Sparse Feature to Dense Correspondence
+### 5.10.4 From Sparse Features to Dense Correspondence
 
-The progression from sparse corners to unified dense matchers illustrates how local tracking and global correlation eventually converged:
+The progression from sparse corners to unified dense matchers illustrates how local tracking and global correlation converged:
 
 ```
 [Sparse Correspondence]
@@ -1183,7 +1194,7 @@ Harris → SIFT → SuperPoint → SuperGlue → LightGlue
     ↓ densification
 [Dense Correspondence]
 Lucas-Kanade (1981)  — local window, sparse-to-dense
-Horn-Schunck (1981)  — global optimization, per-pixel flow
+Horn-Schunck (1981)  — global smoothness, per-pixel flow
     ↓ deep learning
 FlowNet (2015)       — CNN direct prediction
 [PWC-Net](https://arxiv.org/abs/1709.02371) (2018)       — cost volume + coarse-to-fine
@@ -1195,13 +1206,13 @@ FlowFormer (2022)    — cost volume tokenization + transformer
 UniMatch (2023)      — flow + stereo + depth unified
 ```
 
-RAFT's core design—all-pairs feature correlation paired with iterative residual updates—reached far beyond optical flow, directly inspiring **detector-free feature matchers** (LoFTR, RoMa) and **learned dense SLAM** systems such as DROID-SLAM.
+This dense correspondence design was also adopted directly in SLAM. **DROID-SLAM** (Teed & Deng, 2021), for example, integrates RAFT's 4D correlation volume and iterative GRU updates into a joint frontend–backend loop (Dense Bundle Adjustment), substantially improving learned visual SLAM accuracy.
 
 ---
 
 ## Summary
 
-The diagram below brings together every branch of correspondence covered in this chapter—from classical 2D corners and RANSAC to mutual information, 3D-3D point-cloud transformers, dense optical flow, and 3D-aware foundation matchers:
+2D feature detection and description evolved from the speed-accuracy trade-offs of Harris, SIFT, and ORB to the learned pipelines of SuperPoint, SuperGlue, and LightGlue, and onward to detector-free matchers (LoFTR, RoMa) and direct 3D-aware models (DUSt3R, VGGT). In parallel, optical flow, 3D-3D point-cloud registration, and cross-modal MI or projection-based alignment developed along their own constraints. The diagram below summarizes how these branches connect.
 
 ```
 ═══════════════════════════════════════════════════════════════════════════════
@@ -1230,11 +1241,11 @@ Harris (1988) ─────→ SIFT (2004) ───→ FAST (2006) ─→ ORB
     SuperGlue (2020) ──────────────→ LightGlue (2023)
       GNN + cross-attention           adaptive depth/width
       Sinkhorn optimal transport      dual-softmax (Sinkhorn removed)
-      O(N²) × 9 layers                early exit, 3-5× faster
+      O(N²) × 9 layers                early exit, 2.5-4× faster
 
 ═══════════════════════ Shift to Detector-Free Matching ═══════════════════
 
-[Detector-Free Matching]
+[Detector-Free Matching — Pipeline Dismantled]
 
     LoFTR (2021) ──→ QuadTree (2022) ──→ ASpanFormer (2022) ──→ RoMa (2024)
       transformer         O(N)        adaptive span          DINOv2
@@ -1263,8 +1274,6 @@ Harris (1988) ─────→ SIFT (2004) ───→ FAST (2006) ─→ ORB
       coarse-to-fine    iterative GRU     cost tokenization     +depth unified
                             │
                             │ RAFT's ideas propagate
-                            ├──→ LoFTR (all-pairs attention)
-                            ├──→ RoMa (iterative refinement)
                             └──→ DROID-SLAM (correlation + DBA)
 
 ═══════════════════════════════════════════════════════════════════════════════
@@ -1285,33 +1294,16 @@ Harris (1988) ─────→ SIFT (2004) ───→ FAST (2006) ─→ ORB
 
 ═══════════════════════════════════════════════════════════════════════════════
 
-[Cross-Modal — MI-Based Bypass Strategy]
+[Cross-Modal — 2D-3D Correspondence]
 
     MI (information theory) ──→ NMI ──→ NID (Koide et al. 2023)
       multi-modality              normalization  LiDAR-Camera calibration
       statistical dependence
 
+    Projection-based: LiDAR point cloud rendering + SuperGlue (Koide et al. 2023 init)
+    Learning-based: LCD (2020), P2-Net (2021)
+
 ═══════════════════════════════════════════════════════════════════════════════
-
-Summary:
-  1. A flow that replaces the traditional three-stage pipeline
-     (detect → describe → match) with deep learning one step at a time:
-     SIFT → SuperPoint → SuperGlue → LightGlue
-
-  2. A flow that dismantles the pipeline itself and transitions to
-     end-to-end dense matching: RAFT → LoFTR → RoMa
-
-  3. Foundation models: fixing DINOv2 features as the basis for matching
-     and training the matching logic on top of them.
-
-  4. The emergence of 3D-aware matching (2024-2025): DUSt3R → MASt3R →
-     VGGT reverse the usual order. They infer 3D structure directly and
-     derive correspondences from that structure, rather than matching in
-     2D before reconstruction.
-
-  Approaches 2, 3, and 4 extend matching beyond a fixed detector-descriptor
-  pipeline, while approach 1 remains useful when efficiency and
-  interpretability matter.
 ```
 
-With the state-estimation machinery of Chapter 4 and the correspondence methods of this chapter in place, the next chapters put both pieces to work inside complete front-end/back-end systems: visual and visual-inertial odometry (→ Chapter 6) build directly on ORB descriptors, Lucas-Kanade optical flow, and RANSAC geometric verification, while LiDAR odometry (→ Chapter 7) extends 3D-3D correspondence and scan registration into real-time SLAM.
+2D-2D and 2D-3D correspondences together with optical flow supply the measurement frontend for downstream state estimation. **Visual Odometry (VO)** and **Visual-Inertial Odometry (VIO)** systems combine this correspondence frontend with Kalman filtering or nonlinear optimization backends (→ Chapter 4) to recover real-time trajectories from camera and IMU streams (→ Chapter 6).

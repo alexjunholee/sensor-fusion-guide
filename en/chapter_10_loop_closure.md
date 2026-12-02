@@ -1,35 +1,37 @@
 # Chapter 10. Loop Closure and Global Optimization
 
-Place recognition (→ Chapter 9) answers whether the current observation matches a location seen earlier, yet retrieval alone does not fix accumulated drift. Before those candidate matches can bend a drifting trajectory back into global alignment, they must pass geometric scrutiny and enter the SLAM backend as constraints.
+> If place recognition asks whether a robot has passed a location before, loop closure and global optimization turn that revisit information into geometric constraints that correct distortion across the trajectory and map together.
 
-Every odometry or inertial-fusion frontend drifts over time. Even with tightly calibrated sensors, tiny frame-to-frame errors in rotation and translation compound with distance traveled and gradually warp the reconstructed environment. Loop closure breaks this open-loop error growth by recognizing a revisited place and tying the current pose back to an earlier point in the trajectory.
+Place recognition lets a robot recognize locations it visited earlier (→ Chapter 9), yet identifying a revisit alone is not enough. Because odometry integrates relative motion frame by frame, even tightly calibrated sensors accumulate small errors over time. Left uncorrected, this drift causes the same corridor or intersection to appear twice at different positions on the map when the robot returns to its starting point. **Loop closure** adds an accurate relative-pose constraint between the two matched timestamps, distributing and removing the accumulated drift across the full trajectory.
 
-A complete loop-closure system runs in three stages—detection, verification, and correction—with pose graph optimization at the heart of the final step. The same machinery also underpins global relocalization against a prior map and multi-session map merging.
+A complete loop-closure system runs in three stages: candidate detection, geometric verification and graph correction. Its backend resolves those constraints through $SE(3)$ pose graph optimization, outlier-handling mechanisms and real-time incremental optimization (iSAM2). The same geometric constraints and graph-optimization machinery also support global relocalization when tracking drops out or a prior map is available. Multi-session SLAM, which merges maps built across separate runs or multiple robots, rests on the same foundation.
 
 ---
 
 ## 10.1 Loop Closure Pipeline
 
-Closing a loop proceeds through three consecutive stages: **Detection** (finding candidate matches), **Verification** (testing geometric consistency), and **Correction** (optimizing the graph). The asymmetry between errors is stark: missing a valid loop merely leaves drift uncorrected for a little longer, whereas admitting a single false loop can fold the entire map onto itself.
+Closing a loop proceeds through three consecutive stages: **Detection** (finding candidate matches), **Verification** (testing geometric consistency) and **Correction** (optimizing the graph). The correction stage is handled by pose graph optimization (→ §10.2). The asymmetry between errors is stark: missing a valid loop merely delays drift correction, whereas admitting a single false positive can fold and distort the entire map beyond recovery.
 
 ### 10.1.1 Detection: Candidate Search
 
-Loop closure detection asks which past observation resembles the current sensor frame—essentially the same retrieval problem addressed by place recognition (→ Chapter 9).
+Loop closure detection asks which past keyframe resembles the current sensor observation. The problem formulation matches place recognition (→ Chapter 9), and the specific approach depends on the sensor modality.
 
-In **visual loop closure detection**, the system encodes the current image into a global descriptor and queries a database of past keyframes:
+In **visual loop closure detection**, the system encodes the current image into a descriptor and queries a database of past keyframes:
 
-1. **Bag-of-Words (traditional)**: Systems such as ORB-SLAM3 use DBoW2 to compare histograms of quantized ORB descriptors ("visual words"). Each keyframe is represented as a bag-of-words vector $\mathbf{v}_i$, and its similarity to the query vector $\mathbf{v}_q$ is measured by the L1-score $s(\mathbf{v}_q, \mathbf{v}_i) = 1 - \frac{1}{2} \left| \frac{\mathbf{v}_q}{\|\mathbf{v}_q\|} - \frac{\mathbf{v}_i}{\|\mathbf{v}_i\|} \right|$.
+1. **Bag-of-Words (BoW)-based**: Systems such as ORB-SLAM3 use DBoW2 to project local ORB features onto a pretrained vocabulary tree and summarize them as histograms of visual words. Each keyframe is stored as a BoW vector $\mathbf{v}_i$, and its similarity to the query vector $\mathbf{v}_q$ is measured by the L1-norm similarity (L1-score) $s(\mathbf{v}_q, \mathbf{v}_i) = 1 - \frac{1}{2} \left| \frac{\mathbf{v}_q}{\|\mathbf{v}_q\|} - \frac{\mathbf{v}_i}{\|\mathbf{v}_i\|} \right|$.
 
-2. **Learning-based descriptors**: Learned global representations such as [NetVLAD](https://arxiv.org/abs/1511.07247) and [AnyLoc](https://arxiv.org/abs/2308.00688) capture broader appearance context. AnyLoc aggregates dense [DINOv2](https://arxiv.org/abs/2304.07193) features with VLAD and transfers across diverse domains without place-specific labels, though recall should still be validated whenever deploying on a new sensor or environment. Candidates are ranked by cosine similarity:
+2. **Learning-based**: Learned representations such as [NetVLAD](https://arxiv.org/abs/1511.07247) and [AnyLoc](https://arxiv.org/abs/2308.00688) compress an entire image into a fixed-length global descriptor for comparison. In particular, AnyLoc aggregates dense [DINOv2](https://arxiv.org/abs/2304.07193) patch features with VLAD and transfers across diverse domains without place-specific training. Even pretrained models, however, can suffer lower recall under unfamiliar sensor fields of view or lighting conditions, so they should be validated in the target environment before deployment. Candidates are typically ranked by cosine similarity:
 
 $$s(\mathbf{d}_q, \mathbf{d}_i) = \frac{\mathbf{d}_q^\top \mathbf{d}_i}{\|\mathbf{d}_q\| \|\mathbf{d}_i\|}$$
 
-In **LiDAR loop closure detection**, global descriptors summarize 3D scan geometry instead of image appearance:
+In **LiDAR loop closure detection**, global descriptors summarize 3D point-cloud geometry without sensitivity to illumination:
 
-- **[Scan Context](https://doi.org/10.1109/IROS.2018.8593953)**: Preserves spatial layout directly by recording the maximum point height in each bin and sector of a sensor-centered polar grid. A two-stage lookup—a fast ring-key search in a kd-tree followed by sector-shift alignment—keeps retrieval efficient and handles reverse revisits reliably.
-- **[PointNetVLAD](https://arxiv.org/abs/1804.03492) and [OverlapTransformer](https://arxiv.org/abs/2203.03397)**: Learned 3D place-recognition networks whose recall relative to Scan Context varies with the dataset, scanning pattern, and training domain.
+- **[Scan Context](https://doi.org/10.1109/IROS.2018.8593953)**: Compresses the surrounding 3D spatial layout into a 2D matrix by recording the maximum point height in each cell of a sensor-centered polar grid (ring × sector). A rotation-invariant ring-key search in a kd-tree first narrows the candidate pool quickly, and circularly shifting the sector columns then re-ranks candidates, allowing recognition even when the robot approaches from a different yaw angle. Lateral offsets that accompany reverse revisits are handled separately in the original paper via root shifting (§9.3.1).
+- **[PointNetVLAD](https://arxiv.org/abs/1804.03492) and [OverlapTransformer](https://arxiv.org/abs/2203.03397)**: Deep learning methods that learn global descriptors directly from 3D point clouds or range images. Whether they achieve higher recall than a handcrafted geometric descriptor like Scan Context depends on dataset characteristics and match with the training domain. Differences in LiDAR scan pattern, such as channel count and beam distribution, also affect recall.
 
-Before ranking descriptors, the detector must also apply **temporal filtering**. Adjacent keyframes naturally look alike because the robot has barely moved; matching against them reflects continuous tracking rather than a true loop revisit. The required time or travel-distance gap depends on platform speed, keyframe rate, and revisit patterns, so parameters such as the 30-second threshold in the example below should be tuned to the deployment. The function below illustrates this temporal mask combined with normalized cosine-similarity retrieval:
+Before ranking descriptors, the detector must also apply **temporal filtering**. Frames captured just seconds earlier overlap heavily with the current view and naturally score high similarity, yet they only reflect continuous tracking rather than a true loop capable of correcting drift. Keyframes within a recent time window must therefore be excluded from the candidate pool. The minimum time gap should be tuned to platform speed, keyframe rate and expected revisit path length.
+
+The `detect_loop_candidates` function below illustrates this temporal mask combined with L2-normalized cosine-similarity retrieval. In the code, `min_time_gap=30.0` is an illustrative example:
 
 ```python
 import numpy as np
@@ -82,25 +84,25 @@ def detect_loop_candidates(query_descriptor, database_descriptors,
 
 ### 10.1.2 Verification: Geometric Verification
 
-Because candidate retrieval relies on compressed global descriptors, it discards fine-grained 3D layout and inevitably admits **false positives**—genuinely distinct places that happen to look similar. This perceptual aliasing is especially common indoors, where corridors, stairwells, and office bays repeat the same architectural patterns.
+Because candidate retrieval compares only appearance or global-descriptor similarity, it inevitably admits false positives where genuinely distinct places look alike. This phenomenon, where different spaces appear similar in sensor observations, is called **perceptual aliasing**. Typical examples include look-alike corridors in office buildings, apartment complexes with repeating facades, and tree-lined park walkways.
 
-In SLAM, a false positive loop closure is **catastrophic**: even one spurious edge can drag distant parts of the trajectory together and warp the entire map. Geometric verification therefore errs on the side of caution, trading some recall to keep precision as close to 100% as possible.
-
-Depending on the sensor modality and available map structure, systems verify candidates through four complementary checks:
+Geometric verification therefore errs on the side of caution, trading some recall to keep precision as high as possible. Systems cross-check whether a physically consistent 3D rigid transform exists between the two observations and whether that transform agrees with temporal continuity and the surrounding map using the four techniques below:
 
 1. **2D–2D Essential-matrix verification**: Match local features between the query and candidate images and estimate the essential matrix $\mathbf{E}$ inside RANSAC under the epipolar constraint:
 
 $$\mathbf{p}_2^\top \mathbf{E} \mathbf{p}_1 = 0, \quad \mathbf{E} = [\mathbf{t}]_\times \mathbf{R}$$
 
-Rather than trusting a raw inlier count alone, inspect the inlier ratio, spatial distribution across the image, plausibility of the recovered pose, and whether neighboring frames agree. Thresholds such as 20 inliers and a 50% inlier ratio in the code below serve only as starting points for a given detector and scene.
+Do not rely on the raw inlier count alone. Check the inlier ratio and whether the inlier keypoints are evenly distributed across the image. Also verify that the decomposed relative pose is physically plausible and remains consistent when re-tested across alternative hypotheses. Thresholds such as `min_inliers=20` and `min_inlier_ratio=0.5` in the code below are illustrative values and must be tuned to the feature detector and environment.
 
-2. **3D–3D Point cloud registration**: In LiDAR systems, estimate the relative transform $\mathbf{T}_{ij} \in SE(3)$ between two scans with ICP or GeoTransformer, then gate acceptance on the registration fitness score (fraction of aligned points) and residual RMSE.
+2. **3D–3D Point cloud registration**: In LiDAR systems, estimate the relative transform $\tilde{\mathbf{T}}_{ij} \in SE(3)$ between two scans with ICP or GeoTransformer, then check that the registration fitness score (fraction of aligned points) and residual RMSE satisfy acceptance criteria.
 
-3. **2D–3D PnP**: Solve a Perspective-n-Point problem between 2D features in the current frame and 3D map points associated with the candidate keyframe. Notice the coordinate convention: if those 3D points are expressed in the candidate keyframe's local frame, PnP directly yields the relative transform $\mathbf{T}_{ij}$ needed for the loop edge; if they live in the global map frame, PnP returns the query frame's absolute pose, which must then be composed with the candidate's pose.
+3. **2D–3D PnP**: Solve a Perspective-n-Point problem between 2D features in the current frame and 3D map points associated with the candidate keyframe. The coordinate frame chosen for those 3D points determines what PnP returns. If the 3D points are expressed in the candidate keyframe's local frame, PnP directly yields the relative transform $\tilde{\mathbf{T}}_{ij}$ needed for the loop edge. If they live in the global map frame, PnP returns the query frame's absolute pose, which must be composed with the candidate's pose to obtain the relative transform.
 
-4. **Temporal and covisibility consistency**: Single-frame checks are brittle, so systems require agreement across multiple views. ORB-SLAM2 demanded detections of the same place across three consecutive keyframes. ORB-SLAM3 replaces that sequential wait with geometric verification over a local covisibility window: a loop is accepted as soon as the query keyframe and two keyframes covisible with it (three in total) support the transform. Since those covisible neighbors already exist in the map, the system closes loops without waiting for new frames to arrive.
+4. **Temporal and covisibility consistency**: Single-frame checks are brittle, so systems require agreement across multiple views. ORB-SLAM2 demanded detections of the same place across three consecutive keyframes before accepting a loop. ORB-SLAM3 replaces that sequential wait with geometric verification inside the existing map.
 
-The implementation below demonstrates 2D–2D essential-matrix verification using Sampson error inside RANSAC (remember that monocular essential geometry leaves translation scale normalized unless paired with depth, stereo, or map points):
+   The system finds two covisible neighbor keyframes in the map that observe shared map points with the query keyframe, and accepts the loop immediately when all three support a consistent transform. Because that information already lives in the map, loops close earlier without waiting for new keyframes. It falls back to waiting for subsequent keyframes only when the map does not yet contain enough covisible neighbors.
+
+The implementation below demonstrates 2D–2D essential-matrix verification using Sampson error inside RANSAC. Note that monocular essential geometry leaves translation as a unit-norm direction vector, so metric scale must be recovered separately from stereo, depth or map points before using it as a pose-graph loop edge:
 
 ```python
 import numpy as np
@@ -208,23 +210,23 @@ def sampson_error(E, pts1, pts2):
 
 To see how quickly a single bad match can unravel a map, consider a robot traversing two nearly identical corridors. If an erroneous loop closure links keyframe $i$ in corridor A to keyframe $j$ in corridor B, the optimizer pulls those two distant poses together, twisting every intermediate pose along the path and folding the map onto itself.
 
-Because no single test catches every alias, practical SLAM systems stack defenses across both the front-end and back-end:
+Because no single test catches every alias, practical SLAM systems stack defenses across both the frontend and backend:
 
 1. **Multi-stage verification**: Require every candidate to pass appearance similarity, geometric consistency, and temporal or covisibility consistency in sequence before creating a loop edge.
 
-2. **Robust kernels** (detailed in §10.2): Reshape the optimization cost so that large outlier residuals exert bounded influence rather than dominating the solver.
+2. **Robust kernels** (→ §10.2.2): Reshape the optimization cost so that large outlier residuals exert bounded influence rather than dominating the solver.
 
 3. **[Switchable constraints (Sünderhauf & Protzel, 2012)](https://doi.org/10.1109/IROS.2012.6385590)**: Attach an explicit continuous switch variable to each loop closure factor, letting the optimizer turn off edges that conflict with the rest of the graph.
 
-4. **[DCS (Dynamic Covariance Scaling) (Agarwal et al., 2013)](https://doi.org/10.1109/ICRA.2013.6630733)**: Scale each loop edge's covariance dynamically according to its residual, automatically inflating the uncertainty of suspect matches.
+4. **[DCS (Dynamic Covariance Scaling) (Agarwal et al., 2013)](https://doi.org/10.1109/ICRA.2013.6630557)**: Scale each loop edge's covariance dynamically according to its residual, automatically inflating the uncertainty of suspect matches.
 
 5. **[PCM (Pairwise Consistency Maximization) (Mangelson et al., 2018)](https://doi.org/10.1109/ICRA.2018.8460217)**: Test pairwise geometric agreement across multiple loop candidates and commit only to the largest mutually consistent subset.
 
 ### 10.1.4 Correction: Graph Correction
 
-Once a loop candidate survives verification, it enters the pose graph as a constraint encoding the measured relative transform $\mathbf{T}_{ij}$ and its uncertainty $\boldsymbol{\Sigma}_{ij}$, producing the residual error:
+Once a loop candidate survives verification, it enters the pose graph as a constraint encoding the measured relative transform $\tilde{\mathbf{T}}_{ij}$ and its uncertainty $\boldsymbol{\Sigma}_{ij}$. The discrepancy between the current pose estimates $\mathbf{T}_i, \mathbf{T}_j$ and the measurement $\tilde{\mathbf{T}}_{ij}$ is quantified by the six-dimensional residual vector:
 
-$$e_{ij} = \text{Log}(\mathbf{T}_{ij}^{-1} \cdot \mathbf{T}_i^{-1} \cdot \mathbf{T}_j)$$
+$$\mathbf{e}_{ij} = \text{Log}(\tilde{\mathbf{T}}_{ij}^{-1} \cdot \mathbf{T}_i^{-1} \cdot \mathbf{T}_j)$$
 
 With this new edge in place, the backend optimizer (§10.2) re-solves the graph to pull the drifting trajectory back into alignment. Notice that optimization adjusts the node poses rather than the edge measurements themselves, redistributing residuals across the entire loop. That redistribution is uneven by design: guided by graph topology and each edge's information matrix $\boldsymbol{\Omega}_{ij}$, high-confidence odometry segments deform very little while uncertain stretches absorb more of the correction.
 
@@ -232,11 +234,11 @@ With this new edge in place, the backend optimizer (§10.2) re-solves the graph 
 
 ## 10.2 Pose Graph Optimization
 
-Pose graph optimization reconciles local incremental constraints from odometry with global loop-closure constraints, restoring global consistency across the full trajectory.
+**Pose graph optimization (PGO)** reconciles local incremental constraints from odometry with global loop-closure constraints, restoring consistency across the full trajectory. Unlike bundle adjustment, which jointly optimizes large numbers of 3D landmarks and raw feature observations, PGO abstracts the problem into relative-transform constraints between poses alone, preserving computational efficiency even on large-scale trajectories.
 
 ### 10.2.1 SE(3) Pose Graph
 
-Formally, the trajectory is modeled as a graph $\mathcal{G} = (\mathcal{V}, \mathcal{E})$, where the nodes $\mathcal{V} = \{\mathbf{T}_1, \mathbf{T}_2, \ldots, \mathbf{T}_n\}$ represent keyframe poses $\mathbf{T}_i \in SE(3)$ and the edges $\mathcal{E}$ encode relative pose measurements—both sequential odometry edges and long-range loop edges. Each edge $(i, j) \in \mathcal{E}$ carries a measured relative transform $\tilde{\mathbf{T}}_{ij}$ together with an information matrix $\boldsymbol{\Omega}_{ij} = \boldsymbol{\Sigma}_{ij}^{-1}$ reflecting measurement confidence.
+Formally, the trajectory is modeled as a graph $\mathcal{G} = (\mathcal{V}, \mathcal{E})$. The nodes $\mathcal{V} = \{\mathbf{T}_1, \mathbf{T}_2, \ldots, \mathbf{T}_n\}$ represent keyframe poses $\mathbf{T}_i \in SE(3)$, and the edges $\mathcal{E}$ encode relative pose measurements: both sequential odometry edges and long-range loop edges. Each edge $(i, j) \in \mathcal{E}$ carries a measured relative transform $\tilde{\mathbf{T}}_{ij}$ together with an information matrix $\boldsymbol{\Omega}_{ij} = \boldsymbol{\Sigma}_{ij}^{-1}$ reflecting measurement confidence.
 
 Because $SE(3)$ poses do not live in a flat vector space, edge residuals cannot be computed by simple subtraction. Instead, we compare the predicted relative pose $\mathbf{T}_i^{-1}\mathbf{T}_j$ against the measurement $\tilde{\mathbf{T}}_{ij}$ on the Lie group and map the discrepancy to the Lie algebra via the matrix logarithm:
 
@@ -257,11 +259,13 @@ One Gauss-Newton iteration proceeds as follows:
 
 $$\mathbf{H} = \sum_{(i,j)} \mathbf{J}_{ij}^\top \boldsymbol{\Omega}_{ij} \mathbf{J}_{ij}, \quad \mathbf{b} = \sum_{(i,j)} \mathbf{J}_{ij}^\top \boldsymbol{\Omega}_{ij} \mathbf{e}_{ij}$$
 
-3. Solve the linear system via sparse Cholesky decomposition—after addressing **gauge freedom**. Because every edge constrains only *relative* transforms between pairs of nodes, rigidly shifting and rotating the entire trajectory in $SE(3)$ leaves all residuals $\mathbf{e}_{ij}$ untouched. That global invariance gives $\mathbf{H}$ a six-dimensional null space, making it singular until one reference pose is held fixed or anchored with a prior factor so that $\mathbf{H}$ becomes positive definite.
+3. Because each pose connects to only a handful of neighbors, $\mathbf{H}$ is sparse and can be solved quickly via sparse Cholesky decomposition.
+
+   Before factoring, however, **gauge freedom** must be resolved. Because every edge constrains only *relative* transforms between pairs of nodes, rigidly shifting and rotating the entire trajectory in $SE(3)$ leaves all residuals $\mathbf{e}_{ij}$ untouched. That global invariance gives $\mathbf{H}$ a six-dimensional null space, making it singular. Fixing one reference pose or anchoring it with a prior factor makes $\mathbf{H}$ positive definite so Cholesky decomposition proceeds stably.
 4. Retract each pose onto $SE(3)$ via $\mathbf{T}_i \leftarrow \mathbf{T}_i \cdot \text{Exp}(\boldsymbol{\delta}_i)$.
 5. Repeat until the cost change or step norm falls below a convergence tolerance.
 
-In practice, frameworks such as **[g2o (General Graph Optimization)](https://doi.org/10.1109/ICRA.2011.5979949)** (Kümmerle et al., 2011) automate this pipeline: you specify vertex and edge types along with their error functions, and the solver handles sparse linearization, ordering, and Cholesky factorization. The self-contained Python functions below make the underlying $SE(3)$ Lie-algebra operations and cost evaluation explicit:
+In practice, frameworks such as **[g2o (General Graph Optimization)](https://doi.org/10.1109/ICRA.2011.5979949)** (Kümmerle et al., ICRA 2011) automate this pipeline. You specify vertex types for state variables and edge types for error models. The solver then handles sparse normal-equation assembly along with Cholesky and Levenberg-Marquardt updates. ORB-SLAM3 likewise runs both local bundle adjustment and global pose graph optimization on g2o. The self-contained Python functions below make the underlying $SE(3)$ Lie-algebra operations and cost evaluation explicit:
 
 ```python
 import numpy as np
@@ -355,7 +359,7 @@ def pose_graph_cost(poses, edges, measurements, information_matrices):
 
 ### 10.2.2 Robust Kernel
 
-No front-end pipeline rejects 100% of bad measurements. Dynamic objects, registration slips, and perceptual aliasing inevitably leak occasional outliers into the pose graph. Under the standard quadratic penalty $\rho(s) = s$ (where $s = e^2$ is the squared Mahalanobis residual), the gradient grows linearly with the error—meaning a single grossly mismatched loop closure pulls the entire trajectory harder than dozens of valid odometry edges combined.
+No frontend pipeline rejects 100% of bad measurements. Dynamic objects, registration slips, and perceptual aliasing inevitably leak occasional outliers into the pose graph. Under the standard quadratic penalty $\rho(s) = s$, where $s = e^2$ is the squared Mahalanobis residual, the gradient grows linearly with the error. A single grossly mismatched loop closure therefore pulls the trajectory harder than dozens of valid odometry edges combined.
 
 To prevent outliers from hijacking the solution, a **robust kernel** (or M-estimator) replaces the quadratic penalty with a sublinear or bounded function $\rho(s)$ that flattens as $s$ grows large:
 
@@ -366,7 +370,7 @@ To prevent outliers from hijacking the solution, a **robust kernel** (or M-estim
 | Cauchy | $k^2 \log(1 + s/k^2)$ | Smooth attenuation |
 | Geman-McClure | $\frac{s}{k^2 + s}$ | Strong outlier suppression |
 
-Substituting $\rho$ into the pose-graph objective bounds the cost of large edge discrepancies:
+As shown in the table, the Huber kernel keeps a quadratic cost for normal errors below threshold $k$ and grows only linearly beyond $k$, capping the gradient at a constant. By contrast, the Cauchy and Geman-McClure kernels drive the gradient toward zero as the residual grows, effectively ignoring extreme outliers. Substituting $\rho$ into the pose-graph objective bounds the cost of large edge discrepancies:
 
 $$\sum_{(i,j)} \rho\left(\mathbf{e}_{ij}^\top \boldsymbol{\Omega}_{ij} \mathbf{e}_{ij}\right)$$
 
@@ -376,15 +380,15 @@ $$w_i = \rho'(s_i), \quad s_i = \mathbf{e}_i^\top \boldsymbol{\Omega}_i \mathbf{
 
 Here $\rho'$ denotes the derivative of $\rho(s)$ with respect to $s$ as defined in the table above. Because $\rho'(s_i)$ shrinks whenever $s_i$ becomes large, outlier edges automatically lose leverage in the normal equations while inlier edges keep weights near one.
 
-Fixed robust kernels still have a blind spot: when an incorrect loop closure enters the graph early or carries strong local support, an IRLS solver can still get trapped in a distorted local minimum. Two dynamic mechanisms address this directly at the factor level:
+Beyond fixed M-estimator kernels, other methods dynamically adjust the acceptance or weighting of loop-closure edges during optimization:
 
-- **[Switchable constraints](https://doi.org/10.1109/IROS.2012.6385590)**: Sünderhauf & Protzel (2012) augment each loop closure factor with a continuous switch variable $s_{ij} \in [0, 1]$:
+- **[Switchable constraints](https://doi.org/10.1109/IROS.2012.6385590)**: Sünderhauf & Protzel (IROS 2012) augment each loop closure factor with a continuous switch variable $s_{ij} \in [0, 1]$:
 
 $$\rho_{\text{switch}}(\mathbf{e}_{ij}, s_{ij}) = s_{ij}^2 \mathbf{e}_{ij}^\top \boldsymbol{\Omega}_{ij} \mathbf{e}_{ij} + \lambda (1 - s_{ij})^2$$
 
   The first term drives the residual down when the switch is active, while the prior penalty $\lambda (1 - s_{ij})^2$ resists disabling valid loops. Whenever a loop edge conflicts violently with the surrounding odometry, paying the fixed penalty $\lambda$ becomes cheaper than distorting the trajectory, so the optimizer drives $s_{ij} \to 0$ and cleanly switches the outlier off.
 
-- **[DCS (Dynamic Covariance Scaling)](https://doi.org/10.1109/ICRA.2013.6630733)**: Agarwal et al. (2013) eliminate the extra switch variables by deriving a closed-form scaling factor from the residual magnitude, dynamically inflating the covariance of inconsistent loop edges so their weight fades without adding optimization state.
+- **[DCS (Dynamic Covariance Scaling)](https://doi.org/10.1109/ICRA.2013.6630557)**: Agarwal et al. (ICRA 2013) eliminate the extra switch variables by deriving their optimal values in closed form from the residual magnitude. The solver dynamically inflates the covariance of inconsistent loop edges so their weight fades while keeping the optimization state dimension unchanged.
 
 The Python functions below implement the Huber and Cauchy robust kernels, the Huber IRLS weight $\rho'(s)$, and the resulting robust pose-graph cost:
 
@@ -426,7 +430,7 @@ def robust_pose_graph_cost(poses, edges, measurements, info_matrices,
 
 ### 10.2.3 iSAM2: Incremental Smoothing and Mapping
 
-Re-solving the entire pose graph from scratch whenever a new keyframe arrives does not scale to long missions: almost all earlier variables and measurements remain unchanged between consecutive frames. Instead of running full batch optimization on every update, [iSAM2 (Kaess et al., 2012)](https://doi.org/10.1177/0278364911430419) maintains the matrix factorization incrementally, isolating and recomputing only the portion of the graph touched by new measurements.
+Re-solving the entire pose graph from scratch whenever a new keyframe arrives does not scale to long missions: almost all earlier variables and measurements remain unchanged between consecutive frames. Instead of running full batch optimization on every update, [iSAM2 (Kaess et al., 2012)](https://doi.org/10.1177/0278364911430419) maintains the matrix factorization incrementally, isolating and recomputing only the portion of the graph touched by new measurements (§4.5.6).
 
 The data structure that makes this selective update possible is the **Bayes tree**, which arises naturally by giving direction to the clique tree produced when eliminating variables in a factor graph. In MAP estimation, the joint posterior over all poses and landmarks factors into a product of local measurement factors $f_k(\mathbf{x}_k)$:
 
@@ -436,17 +440,15 @@ Eliminating variables one by one converts this undirected factor graph into a pr
 
 $$p(\mathbf{x} | \mathbf{z}) = \prod_i p(x_i | \text{Sep}(x_i))$$
 
-where $\text{Sep}(x_i)$ denotes the separator of $x_i$ in the clique tree—the remaining conditioning variables still coupled to $x_i$ at the moment it is eliminated. Grouping variables that share the same elimination structure forms cliques organized into a rooted tree, the Bayes tree.
+where $\text{Sep}(x_i)$ denotes the separator of $x_i$, meaning the remaining variables coupled to $x_i$ through factors at the moment $x_i$ is eliminated. The Bayes tree goes a step further by grouping densely coupled conditional densities into a tree of cliques. Each clique $C_k$ is partitioned into its own frontal variables $F_k$ and the separator variables $S_k$ shared with its parent clique, factoring the full posterior into a product of clique conditionals ([Kaess et al., 2012](https://doi.org/10.1177/0278364911430419), Eq. (13)):
 
-Because dependencies flow upward toward the root, an incremental update only disturbs the subtree along the path from the newly constrained variables to the root:
+$$p(\mathbf{x} | \mathbf{z}) = \prod_k p(F_k | S_k)$$
 
-1. **Affected clique detection**: Identify the cliques touched by the newly added factor—typically just a handful during normal odometry.
-2. **Partial re-factorization**: Re-run QR decomposition only for those affected cliques and their ancestors up to the root.
-3. **Tree reuse**: Leave all unaffected branches of the Bayes tree completely untouched.
+The efficiency of an **incremental update** comes directly from this tree structure. When a new factor arrives, iSAM2 does not re-factor the entire Bayes tree. Instead, it detaches and partially re-factors only the cliques along the path from the new factor's variables up to the root. Unaffected branches remain intact, and the elimination ordering updates only within that upper portion.
 
-Two additional mechanisms keep iSAM2 both accurate and fast over long runs. Through **fluid relinearization**, it selectively re-linearizes only those variables whose estimates have drifted beyond a threshold, avoiding iSAM v1's periodic full-batch relinearization (though a large loop closure can still propagate across much of the tree). Through **incremental variable reordering**, it updates the elimination ordering locally around newly added variables rather than recomputing a global fill-reducing ordering for the entire graph.
+To bound linearization error in nonlinear problems, **fluid relinearization** selectively re-linearizes only variables whose current estimates have drifted beyond a threshold from their previous linearization points. When a large loop closure suddenly bridges the distant past and the present, however, its effect propagates across the intermediate path and near the root. That widens the region that must be re-linearized and re-factored.
 
-In practice, iSAM2 lives at the core of the GTSAM library and drives backends such as [LIO-SAM](https://arxiv.org/abs/2007.00258), whereas systems like ORB-SLAM3 rely on a customized g2o solver for bundle adjustment and pose-graph optimization. The simplified class below omits the Bayes tree's clique factorization to illustrate the core idea of tracking affected variables across odometry and loop-closure updates:
+The simplified `SimpleIncrementalOptimizer` class below omits the Bayes tree's clique factorization to illustrate the core idea of tracking affected variables (`affected`) and selectively re-optimizing only the relevant region when new edges or loop closures arrive:
 
 ```python
 class SimpleIncrementalOptimizer:
@@ -526,16 +528,19 @@ Whereas loop closure asks *"Have I been here before?"* during an active mapping 
 
 With a prior map in hand, relocalization registers live sensor observations back to that map:
 
-- **Visual relocalization**: Extract local keypoints from the current camera image, retrieve candidate keyframes or map landmarks via visual words or descriptor matching, establish 2D–3D correspondences, and recover the pose with PnP inside RANSAC before resuming frame-to-frame tracking. ORB-SLAM3, for instance, retrieves candidate keyframes through DBoW2, matches ORB descriptors, solves pose with MLPnP + RANSAC (replacing the EPnP solver used through ORB-SLAM2 with a formulation independent of a specific camera model), and refines the estimate via guided local feature matching.
-- **LiDAR relocalization**: Register the live scan against a prior point-cloud map in three steps: narrow the search space with a global descriptor such as Scan Context or PointNetVLAD, compute a coarse alignment via FPFH + RANSAC or GeoTransformer, and refine the pose to centimeter accuracy with ICP or GICP.
+**Visual relocalization**: Extract local keypoints from the current camera image and retrieve candidate keyframes or map landmarks via visual-word indexing or descriptor matching. After establishing 2D–3D correspondences, solve for the 6-DoF pose with PnP inside RANSAC and use it to resume frame-to-frame tracking.
+
+ORB-SLAM3, for instance, retrieves candidate keyframes through DBoW2, matches ORB descriptors and solves for the initial pose with MLPnP + RANSAC. Whereas ORB-SLAM2 relied on EPnP for calibrated pinhole cameras, ORB-SLAM3 switched to MLPnP to support diverse camera models including fisheye lenses. It then refines the pose via guided search by reprojecting map points to gather additional correspondences.
+
+**LiDAR relocalization**: Register the live scan against a prior 3D point-cloud map. Running ICP directly on a huge map easily gets trapped in local minima, so systems first narrow the region with a global descriptor such as Scan Context or PointNetVLAD. They then compute a coarse alignment via FPFH + RANSAC or GeoTransformer, and refine the pose to millimeter or centimeter accuracy with ICP or GICP (fine registration).
 
 ### 10.3.2 Prior Map + Online Sensor
 
 Production autonomous vehicles routinely localize in real time against pre-built HD maps using live onboard sensors. Deploying that pairing in the real world surfaces three persistent challenges:
 
-- **Map staleness and environmental change**: Construction, seasonal foliage, and parked vehicles alter scenes over time, so localizers must stay robust to discrepancies between the stored map and live observations.
-- **Cross-modal mismatch**: An HD map may have been surveyed with LiDAR while a fleet vehicle carries only cameras, demanding cross-modal registration across fundamentally different sensing modalities.
-- **Cold-start initialization**: When the vehicle wakes up with no prior pose estimate—for instance inside an underground garage where GNSS is unavailable—global place recognition over the entire map must bootstrap the initial pose.
+- **Map staleness and environmental change**: Construction zones, changing building facades and seasonal foliage alter scenes over time. Localizers must stay robust to these discrepancies between the stored map and live observations without mistaking them for failures.
+- **Cross-modal mismatch**: An HD map may have been surveyed with expensive LiDAR while a production vehicle carries only cameras, demanding cross-modal registration across geometry and appearance.
+- **Cold-start initialization**: When a vehicle has just exited an urban underground garage or lacks GNSS, it has no prior pose estimate. Because a narrow search window cannot help, global place recognition over the entire map must bootstrap the initial pose.
 
 ### 10.3.3 Monte Carlo Localization (MCL)
 
@@ -550,7 +555,9 @@ $$x_t^{[k]} \sim p(x_t | u_t, x_{t-1}^{[k]})$$
 $$w_t^{[k]} = p(z_t | x_t^{[k]}, m)$$
 4. **Resampling**: Draw a new particle generation with probability proportional to particle weights, replicating hypotheses that match the measurements and culling inconsistent ones.
 
-Because a particle set is non-parametric, MCL naturally maintains **multi-modal distributions** whenever multiple locations look plausible, collapsing onto a single pose only as distinct landmarks break the symmetry. In genuinely ambiguous layouts—such as long, symmetric corridors—multiple modes properly persist until a distinguishing junction appears; conversely, using too few particles or an overly peaked likelihood model can prematurely deplete the true mode and lock the filter onto the wrong location.
+Because a particle set is non-parametric, MCL naturally maintains **multi-modal distributions** whenever multiple locations look plausible. It keeps competing hypotheses alive until distinct landmarks break the ambiguity and collapse the set onto a single mode. In genuinely symmetric layouts, such as long uniform corridors, multiple modes properly persist until a distinguishing junction appears.
+
+In practice, implementations must guard against **particle deprivation**. Using too few particles or an overly peaked sensor likelihood model can prematurely eliminate particles near the true pose, locking the filter onto the wrong location.
 
 The 2D LiDAR implementation below illustrates this full predict–update–resample loop on an occupancy grid:
 
@@ -725,38 +732,38 @@ Real-world mapping rarely happens in one uninterrupted trajectory. A building ma
 
 ### 10.4.1 Map Anchoring
 
-Before separate sub-maps can be fused, their independent coordinate origins must be tied together—a step known as **map anchoring**. Depending on what overlaps or external signals exist, systems establish that relative transform in three ways:
+Before separate sub-maps can be fused, their independent coordinate origins must be tied together in a step known as **map anchoring**. Depending on what overlaps or external signals exist, systems establish that relative transform in three ways.
 
-1. **Shared landmarks**: When two sessions observe common 3D map points or landmarks in an overlapping region, the relative transform ${}^{A}\mathbf{T}_{B}$ follows directly by aligning corresponding points:
+**Method 1 (Shared landmarks)**: When two sessions observe common 3D landmarks or keypoints in an overlapping region, the relative rigid transform ${}^{A}\mathbf{T}_{B}$ follows directly by minimizing Euclidean distance across corresponding 3D point pairs:
 
 $${}^{A}\mathbf{T}_{B} = \arg\min_{\mathbf{T}} \sum_k \| \mathbf{p}_k^A - \mathbf{T} \cdot \mathbf{p}_k^B \|^2$$
 
-2. **Place recognition**: Even without pre-associated landmarks, place recognition can match keyframes across sessions that revisited the same spot, providing anchor pairs for relative-pose estimation.
+**Method 2 (Place recognition)**: Without pre-associated shared landmarks, place recognition matches keyframes across the two sessions that revisited the same spot. Geometric registration between those matched pairs then yields the initial coordinate transform.
 
-3. **GNSS**: Outdoors, when both sessions log GNSS measurements, satellite coordinates anchor each map directly into a shared global reference frame.
+**Method 3 (GNSS)**: Outdoors, when both sessions log GNSS measurements, satellite coordinates anchor both map origins and orientations directly into a shared global reference frame.
 
 ### 10.4.2 Inter-Session Loop Closure
 
 Once anchoring yields a rough alignment, **inter-session loop closure** refines the registration between trajectories. The mechanics mirror single-session loop closure, except two hazards grow sharper across separate runs:
 
-1. **Appearance change**: Hours, lighting, weather, and seasons shift between sessions. Foundation-model descriptors such as AnyLoc handle these visual shifts far better than brittle hand-crafted local descriptors.
+1. **Appearance change**: Hours, lighting, weather and seasons shift between sessions. Foundation-model descriptors such as AnyLoc achieve much higher recall across these shifts than classical local descriptors (§9.2.4).
 
-2. **Frame misalignment**: Because initial map anchoring may be coarse, widen the candidate search rather than relaxing verification standards. Open up the pose prior's search gate, retrieve more candidates, run additional RANSAC iterations, and broaden the basin of initial guesses passed to registration—but never loosen geometric verification's residual acceptance criteria, or false inter-session loops will pass straight through and corrupt both maps.
+2. **Frame misalignment**: Initial map anchoring errors or accumulated per-session drift can leave the same place far apart in predicted coordinates. Widen the pose prior's search gate, retrieve more candidates, run additional RANSAC iterations and broaden the basin of initial guesses passed to registration. Never loosen geometric verification's residual acceptance criteria, however, or false inter-session loops will pass straight through and corrupt the merged map.
 
 ### 10.4.3 ORB-SLAM3 Multi-Map System
 
 ORB-SLAM3's **Atlas** architecture gives a concrete blueprint for managing and merging multiple maps automatically:
 
 1. **Active map**: Normal tracking appends new keyframes and map points to the single currently active map.
-2. **Map creation**: Whenever tracking fails (for example due to occlusion or a textureless wall), Atlas preserves the current map in an inactive pool and spawns a fresh active map from the new origin.
-3. **Map merging**: Whenever place recognition links the active map to an inactive map in Atlas, the two maps fuse seamlessly:
+2. **Map creation**: When occlusion or fast motion breaks tracking and relocalization also fails, Atlas does not discard the map built so far. It preserves the current map in an inactive pool and spawns a fresh active map from that point forward.
+3. **Map merging**: Whenever place recognition links the active map to an inactive map in Atlas, the two maps are merged:
    - Estimate the relative transform $\mathbf{T}_{merge}$ from the matched keyframe pair.
-   - Transform all keyframes and map points of the inactive map by $\mathbf{T}_{merge}$.
-   - Fuse duplicate map points across the overlap.
-   - Run welding bundle adjustment to restore local and global consistency across the seam.
+   - Assemble a **welding window** from the two matched keyframes, their covisible neighbor keyframes and the map points they observe. Transform the active map's keyframes and map points by $\mathbf{T}_{merge}$ to align them into the inactive map's coordinate frame.
+   - Merge the aligned maps into a single new active map while fusing duplicate map points across the overlap.
+   - Run local bundle adjustment inside the welding window around the seam, and propagate the boundary correction across the rest of the map via pose graph optimization.
 4. **Cross-session persistence**: A map saved from an earlier run can be reloaded as an inactive map in Atlas; as soon as the live session crosses an overlapping area, the old and new maps merge automatically.
 
-The skeleton below captures Atlas's active/inactive map lifecycle and merge hook:
+The `MultiMapAtlas` skeleton below captures Atlas's active/inactive map lifecycle and merge hook. For simplicity, `_merge_maps` transforms the inactive map into the active map's frame. Actual ORB-SLAM3 transforms the active map into the inactive map's coordinate frame instead.
 
 ```python
 class MultiMapAtlas:
@@ -826,6 +833,8 @@ class MultiMapAtlas:
         """
         Merge the merge_id map into the active_id map.
         Transform all keyframes/map points of merge_id by T_merge.
+        (Simplification: ORB-SLAM3 instead transforms the active map into the
+        inactive map's coordinate frame; see §10.4.3.)
         """
         merge_map = self.maps[merge_id]
         active_map = self.maps[active_id]
@@ -859,26 +868,30 @@ class MultiMapAtlas:
 
 When a fleet of robots explores an environment in parallel, their individual maps must be reconciled in real time under three additional operational constraints:
 
-- **Communication bandwidth**: Robots rarely have bandwidth to broadcast raw point clouds or dense images, so candidate search shares only compact global descriptors (such as Scan Context or compressed visual descriptors). Only after a candidate fires do robots exchange sparse local features or downsampled scans for geometric verification, and distributed optimization exchanges just the boundary poses and uncertainties adjacent to inter-robot links.
-- **Distributed optimization**: Without relying on a central server, robots must solve a joint pose graph autonomously—the setting addressed by systems such as Kimera-Multi and Swarm-SLAM.
+- **Communication bandwidth**: Robots rarely have bandwidth to broadcast raw point clouds or dense images, so candidate search shares only compact global descriptors such as Scan Context or compressed visual descriptors. Only after a candidate fires do robots exchange sparse local features or downsampled scans for geometric verification. During distributed optimization, they exchange only the boundary pose estimates and uncertainties adjacent to inter-robot links.
+- **Distributed optimization**: Without relying on a central server, robots must solve a joint pose graph autonomously, as in systems such as Kimera-Multi and Swarm-SLAM.
 - **Unknown initial relative poses**: Because robots start in arbitrary, uncalibrated frames, global alignment must emerge directly from inter-robot loop closures.
 
 Formally, the distributed pose-graph objective splits into each robot's internal edges $\mathcal{E}_r$ plus the cross-robot loop edges $\mathcal{E}_{\text{inter}}$:
 
 $$\mathbf{T}^* = \arg\min \sum_{\text{robot } r} \sum_{(i,j) \in \mathcal{E}_r} \rho(\mathbf{e}_{ij}) + \sum_{(i,j) \in \mathcal{E}_{\text{inter}}} \rho(\mathbf{e}_{ij})$$
 
-Each robot optimizes over its own local edges $\mathcal{E}_r$ while exchanging boundary-state messages across $\mathcal{E}_{\text{inter}}$, typically via distributed ADMM or Gauss-Seidel block coordinate descent. Care is needed with theoretical guarantees, however: because pose graphs involve 3D rotations, the objective is non-convex, so convex ADMM convergence theorems do not apply off the shelf. Even reaching a first-order critical point depends on verifying the algorithm's specific hypotheses—for instance, [non-convex ADMM convergence results](https://arxiv.org/abs/1410.1390) require suitable problem structure and a sufficiently large penalty parameter, and both initialization and communication topology affect the final solution. Rather than relying on ADMM or Gauss-Seidel alone, [certifiably correct methods such as DC2-PGO](https://arxiv.org/abs/1911.03721) solve the formulated relaxation under its required conditions and verify global optimality a posteriori.
+Each robot optimizes over its own local edges $\mathcal{E}_r$ while exchanging boundary-state messages across $\mathcal{E}_{\text{inter}}$ with its neighbors. Distributed solvers typically rely on ADMM or Gauss-Seidel block coordinate descent.
+
+Theoretical guarantees require care because 3D rotations make the pose-graph objective non-convex, so standard convex ADMM convergence theorems do not apply off the shelf. Even first-order stationary-point convergence in [Hong et al.](https://arxiv.org/abs/1410.1390) requires suitable consensus or sharing structure and a sufficiently large penalty parameter. Both initialization and communication topology also strongly affect the final solution. As an alternative, the T-RO paper [DC2-PGO](https://arxiv.org/abs/1911.03721) solves distributed PGO as a convex relaxation via semidefinite relaxation. Provided measurement noise remains within a moderate bound, it also verifies a posteriori in a distributed manner whether the recovered solution is globally optimal.
 
 ---
 
-## 10.5 Outlier-Robust Incremental Back-Ends (2022–2024)
+## 10.5 Outlier-Robust Incremental Backends (2022–2024)
 
-Recent backend research pushes robust incremental optimization and multi-robot outlier rejection even further:
+Loop-closure backends must balance real-time incremental optimization (§10.2.3) with outlier rejection (§10.2.2). Recent research targets keeping real-time incremental optimization accurate and stable even when large numbers of false loop closures enter the graph.
 
-- **[riSAM (McGann et al., 2023)](https://arxiv.org/abs/2209.14359)** brings [Graduated Non-Convexity](https://arxiv.org/abs/1909.08605) (GNC) into an incremental robust backend. Under its synthetic and experimental benchmarks, the paper reports coping with outlier rates above 90% alongside competitive comparisons to offline baselines—though performance on arbitrary outlier structures or poor initializations still requires validation.
-- **[Kimera2 (Abate et al., 2024)](https://arxiv.org/abs/2401.06323)** upgrades the Kimera SLAM library by swapping PCM outlier rejection in the backend for GNC, improving resilience across drones, autonomous vehicles, and broader metric-semantic SLAM deployments.
-- **[Group-k Consistent Measurement Set Maximization (Forsgren & Kaess, 2022)](https://arxiv.org/abs/2209.02658)** strengthens PCM's pairwise consistency test to $k$-way group consistency, filtering out false positives more aggressively during multi-robot map merging.
+Presented at ICRA 2023, **[riSAM (McGann et al., 2023)](https://arxiv.org/abs/2209.14359)** combines the incremental optimizer iSAM2 with [Graduated Non-Convexity](https://arxiv.org/abs/1909.08605) (GNC) in a robust incremental backend. On the MIT CSAIL and Intel Research Lab datasets with 10% to 90% false-positive loop closures injected, riSAM achieved the highest accuracy among online methods and matched or outperformed offline batch optimization. Still, the same advantage cannot be assumed across untested outlier distributions or worse initializations.
+
+Presented at ISER 2023, **[Kimera2 (Abate et al., 2024)](https://arxiv.org/abs/2401.06323)** updates the Kimera SLAM pipeline. Its pose-graph backend Kimera-RPGO adds GNC as an option alongside PCM for outlier rejection, while its frontend Kimera-VIO refines feature tracking and keyframe selection. The system was evaluated across drones, quadrupeds, wheeled robots and simulated autonomous vehicles.
+
+**[Group-k Consistent Measurement Set Maximization (Forsgren et al., 2022)](https://arxiv.org/abs/2209.02658)** addresses cases where checking only two measurements at a time cannot reliably detect geometric inconsistency. The authors generalize PCM's pairwise consistency test to $k$-measurement group consistency (group-$k$ consistency) and analyze its advantages over PCM on simulation data.
 
 ---
 
-Loop closure and global optimization turn drifting odometry into a globally consistent trajectory. Yet a trajectory alone is only the skeleton of a SLAM system—the robot still needs a lasting representation of the world around it. Should that map be a sparse voxel grid, a smooth triangle mesh, a neural radiance or Gaussian field, or a hierarchical scene graph? Answering that question brings us to **spatial representations** (→ Chapter 11).
+Loop closure and global optimization turn drifting odometry into a globally consistent trajectory. The next step is choosing how to organize the sensor observations collected along that trajectory into a 3D spatial representation suited to path planning, rendering, and semantic reasoning (→ Chapter 11).

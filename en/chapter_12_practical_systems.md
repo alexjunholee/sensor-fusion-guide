@@ -1,39 +1,26 @@
-# Chapter 12. Practical Systems and Benchmarks
+# Ch.12 — Practical Systems and Benchmarks
 
-The preceding chapters built the core pieces of a spatial perception stack—from physical sensor models and calibration to state estimation, odometry, place recognition, loop closure, and the hierarchical spatial representations of Chapter 11. On a physical robot, however, those pieces can no longer be tuned in isolation. Weight, power, compute, latency, and safety margins force hard architectural trade-offs across the entire pipeline.
-
-This chapter examines how complete systems bring these components together on three representative platforms—autonomous vehicles, drones, and handheld or backpack mapping rigs—before turning to the standardized benchmarks, trajectory metrics (ATE and RPE), and open-source tools needed to evaluate and reproduce them fairly.
+Preceding chapters examined core components such as sensor modeling, state estimation, odometry, place recognition, and spatial representations in isolation. On physical platforms such as autonomous vehicles, drones, and handheld mapping rigs, however, these modules do not operate independently; they run interlocked within a single pipeline under limited compute and power, strict latency bounds, and safety requirements. Because physical constraints and operational goals differ by platform, trade-offs diverge sharply across sensor configurations, fusion architectures, and optimization strategies. Once integrated, the field performance of the system must be verified with standardized benchmarks and evaluation metrics.
 
 ---
 
-## 12.1 Autonomous Driving Perception Stack
+## 12.1 Platform-Specific System Design
 
-On public roads, high vehicle speeds and strict safety requirements leave no margin for single-point failures. An autonomous-driving safety architecture must detect single-sensor faults and bound the resulting risk: whether the vehicle continues operating or transitions to a minimal-risk condition depends on its Operational Design Domain (ODD) and safety case, and combining complementary sensors provides the redundancy and cross-checks that make such guarantees possible.
+### 12.1.1 Autonomous Driving
 
-### 12.1.1 Sensor Suite Configuration Examples
+An autonomous vehicle's sensor system must be designed so that a single-sensor failure does not immediately lead to an accident. Even if one sensor fails, the system must detect the anomaly promptly and block faulty readings from propagating to downstream modules. Whether the vehicle continues driving after a fault or enters a minimal risk condition to come to a stop depends on its Operational Design Domain (ODD) and safety case. Co-locating sensors based on different physical principles allows another modality to fill the gap when one sensor degrades, while enabling routine cross-checks across sensor outputs.
 
-Different platforms balance redundancy, field of view, and hardware cost in markedly different ways, as illustrated by three widely cited configurations:
+#### Sensor Suite Configuration Examples
 
-**Waymo** (5th generation):
-- 1 × long-range LiDAR (360°, up to 300 m)
-- 4 × short-range LiDAR (covering near-field blind spots)
-- 29 × cameras (360° coverage, varied fields of view)
-- 6 × radar (long-range velocity measurement)
-- IMU, GNSS, wheel encoder
+Which sensors and how many units a vehicle actually carries vary widely with redundancy requirements, cost, and perception architecture strategy.
 
-**[nuScenes](https://arxiv.org/abs/1903.11027) collection vehicle**:
-- 1 × 32-beam spinning LiDAR
-- 6 × surround cameras (360° coverage)
-- 5 × radar
-- IMU, GNSS
-
-**Camera-centric production example**:
-- Some production systems anchor perception around multiple surround cameras and neural networks rather than LiDAR.
-- Because sensor suites and radar fitments change across vehicle generations, regional markets, and model years, no manufacturer should be generalized as having one fixed "vision-only" configuration.
+- **Waymo** (5th generation): Carries 1 long-range LiDAR with a 360° field of view detecting beyond 300 m and 4 short-range perimeter LiDARs covering near-field blind spots at the four corners of the vehicle. Surrounding coverage comes from 29 cameras arranged with overlapping 360° fields of view, radar for velocity measurement, an IMU, GNSS, and wheel encoders. Waymo's announcement does not disclose the exact radar count.
+- **[nuScenes](https://arxiv.org/abs/1903.11027) collection vehicle**: Equipped with 1 32-beam spinning LiDAR, 6 surround cameras for 360° coverage, 5 radars, an IMU, and GNSS.
+- **Camera-centric production example**: An architecture built around multiple surround cameras and neural-network perception at the core of the pipeline. Because sensor combinations and radar fitment vary across vehicle generations, regional markets, and model years, any citation or comparison of a specific manufacturer's configuration must specify both the generation and the release period.
 
 ### 12.1.2 Production-Level Fusion Pipeline
 
-Once sensor streams are hardware-synchronized, a production autonomous-driving stack routes each modality through specialized preprocessing before fusing them for downstream perception and planning. The diagram below sketches a conceptual dataflow rather than a rigid dependency graph: localization, in particular, does not sit downstream of tracking and prediction, but runs in parallel from GNSS, IMU, LiDAR, and wheel measurements so its state estimates feed perception, prediction, and planning alike.
+The diagram below sketches the overall sensor-fusion flow in a production autonomous-driving stack. Arrows indicate only the primary direction of data flow; in production vehicle software, the modules interact much more tightly. Localization, for instance, runs in parallel with perception using GNSS, IMU, LiDAR, and wheel observations, and its ego-pose estimates are shared simultaneously by perception, prediction, and planning.
 
 ```
 Sensor synchronization (HW trigger + PTP)
@@ -56,13 +43,13 @@ Sensor synchronization (HW trigger + PTP)
 [Planning & Control]
 ```
 
-A central architectural choice in this pipeline is **where** modalities meet—specifically, whether to combine final detections or intermediate features:
+Multi-sensor fusion architectures split into two main approaches depending on where the sensor outputs are combined:
 
-- **Late fusion**: Each modality independently proposes 3D bounding boxes, which are merged afterward via Non-Maximum Suppression (NMS). While this modular boundary is easy to inspect and debug, it discards low-level cross-sensor cues before fusion even begins.
+- **Late fusion**: Each modality independently detects 3D bounding boxes, which are merged afterward via Non-Maximum Suppression (NMS), keeping only the highest-confidence box among overlapping detections. Clear module boundaries simplify development and debugging. Because only final per-sensor detections are combined, however, it is difficult to compensate for a target missed by one sensor using raw cues from another.
 
-- **Deep fusion**: Modalities interact at the learned feature level, though architectures differ in where that interaction occurs. [BEVFusion](https://arxiv.org/abs/2205.13542) (MIT) projects camera and LiDAR features into a shared Bird's Eye View (BEV) plane and combines them there, whereas TransFusion initializes object queries from LiDAR BEV features and cross-attends to image features inside a transformer decoder. Both strategies exploit cross-sensor complementarity more effectively than late fusion, at the cost of requiring large-scale labeled multi-sensor datasets for end-to-end training.
+- **Deep fusion**: Intermediate sensor features are combined inside a neural network so the fusion mechanism itself is learned from data. Where and how features interact varies by model. [BEVFusion](https://arxiv.org/abs/2205.13542) (MIT) projects camera and LiDAR features onto a shared bird's-eye view (BEV) grid and combines them there. TransFusion instead initializes object queries from LiDAR BEV features and applies cross-attention to image features inside a transformer decoder. The network learns to compensate for one sensor's weaknesses using cues from another, at the cost of requiring large-scale labeled multi-sensor datasets for end-to-end training.
 
-To make BEV feature alignment concrete, the following conceptual implementation illustrates how camera features are lifted along predicted depth distributions and splatted onto the same top-down grid as voxelized LiDAR features:
+The pseudo-code below illustrates a typical deep-fusion computation flow that aligns and combines camera and LiDAR features on a shared BEV plane using an LSS (Lift-Splat-Shoot)-style scheme:
 
 ```python
 # BEV Fusion conceptual diagram (pseudo-code)
@@ -106,13 +93,13 @@ def bev_fusion_pipeline(lidar_points, camera_images, calibrations):
 
 ### 12.1.3 Localization Stack
 
-Because urban canyons introduce severe GNSS multipath errors of several meters while local scan matching can fall into wrong local minima without a coarse prior, autonomous driving typically splits localization into two complementary layers:
+Autonomous-driving localization is typically structured into two layers to satisfy two distinct requirements: global initialization and fine registration.
 
-1. **Global localization**: RTK or PPP GNSS supplies a coarse pose estimate on the map, anchoring the vehicle globally even though multipath limits its standalone reliability in dense cities.
+1. **Global localization**: Correction-based GNSS such as RTK or PPP provides a coarse initial pose on the map. In urban canyons, however, signal reflections off tall buildings cause multipath errors of several meters, making GNSS alone insufficient for driving-grade precision.
 
-2. **Map-relative localization**: Current LiDAR scans are registered against an HD point-cloud map via NDT or ICP. Given accurate prior maps, sufficient overlap, distinct geometry, and reliable initialization, scan matching locks down position where GNSS degrades—though claiming centimeter-level accuracy still requires validation under the specific map and evaluation protocol.
+2. **Map-relative localization**: Incoming LiDAR scans are registered against a pre-built HD point-cloud map via NDT or ICP. Given an accurate prior map, sufficient overlap between scan and map, distinct surrounding geometry, and an initial pose error within tolerance, scan matching estimates position accurately even where GNSS degrades. Whether centimeter-level accuracy is actually achieved, however, must be verified separately under the given map quality and operating conditions.
 
-A factor-graph backend unifies these asynchronous measurements with high-rate inertial prediction and wheel odometry:
+In deployed systems, the two layers are not kept separate. Instead, a factor graph combines short-term IMU prediction, LiDAR map registration, GNSS global anchors, and wheel-speed observations to estimate the optimal state $\mathbf{x}^*$ jointly:
 
 $$\mathbf{x}^* = \arg\min \underbrace{f_{\text{IMU}}}_{\text{prediction}} + \underbrace{f_{\text{LiDAR}}}_{\text{map matching}} + \underbrace{f_{\text{GNSS}}}_{\text{global anchor}} + \underbrace{f_{\text{wheel}}}_{\text{velocity}}$$
 
@@ -120,33 +107,31 @@ $$\mathbf{x}^* = \arg\min \underbrace{f_{\text{IMU}}}_{\text{prediction}} + \und
 
 ## 12.2 Drones/UAVs
 
-Unlike passenger vehicles that carry generous battery capacity, payload margins, and multi-GPU compute, aerial platforms operate under tight budgets for mass, power, and aerodynamic drag while executing agile 6-DoF maneuvers. Sensor fusion on drones must adapt to those constraints from the ground up.
-
 ### 12.2.1 Visual-Inertial-Centric Systems
 
-Because traditional spinning LiDARs are too heavy and power-hungry for small multirotors, most drones rely on a camera–IMU pair, though compact solid-state LiDARs such as the Livox Mid-360 are beginning to broaden what small airframes can carry. On any rotorcraft, high-frequency propeller vibration injects substantial noise into inertial measurements, making mechanical vibration-isolating mounts and software filtering equally essential.
+Unlike passenger vehicles, small drones face severe payload-weight and battery-power (SWaP) constraints. Because heavy, power-hungry LiDARs are difficult to carry, a lightweight, low-power camera–IMU pair has become the standard choice. Some drone platforms, however, do carry compact, lightweight LiDARs such as the Livox Mid-360. Compounding this budget constraint is mechanical vibration characteristic of rotorcraft: high-frequency propeller vibration couples directly into IMU measurements and inflates integration error, making hardware vibration-isolation mounts and software filtering jointly necessary.
 
-Three visual-inertial odometry (VIO) architectures see wide deployment on drones, trading off accuracy against onboard compute:
-- **VINS-Mono/Fusion**: Tightly coupled nonlinear optimization that integrates smoothly with flight stacks such as PX4.
-- **MSCKF/OpenVINS**: Filter-based estimation whose low computational footprint suits resource-constrained embedded boards.
-- **Basalt**: Visual-inertial mapping built around nonlinear factor recovery for consistent long-term trajectory estimation.
+Depending on the compute budget and whether a global map is reused, open-source VIO systems for drones are chosen from optimization-based, filter-based, or factor-recovery designs:
+- **VINS-Mono/Fusion**: Tightly coupled nonlinear optimization widely used in integration with flight controllers such as PX4.
+- **MSCKF/OpenVINS**: Filter-based estimators with a low computational footprint, suited to resource-constrained embedded boards.
+- **Basalt**: Introduced nonlinear factor recovery in Usenko et al. (RA-L 2020), "Visual-Inertial Mapping with Non-Linear Factor Recovery," compressing and summarizing information extracted during VIO into nonlinear factors for reuse in global map optimization.
 
 ### 12.2.2 GPS-Denied Navigation
 
-Autonomous flight indoors, inside tunnels, beneath forest canopy, or under electronic-warfare interference deprives a drone of reliable satellite positioning. How the system bounds drift depends on what prior maps or external infrastructure are available:
+Indoors, inside tunnels, beneath dense forest canopy, or under jamming, a drone cannot rely on GPS signals. In such GPS-denied environments, autonomous flight strategies depend on whether prior maps or external infrastructure can be prepared in the workspace:
 
-1. **VIO alone**: Without external anchors, drift grows over time; the allowable mission duration therefore follows directly from motion dynamics, scene texture, calibration accuracy, loop-closure opportunities, and the vehicle's error budget.
-2. **VIO + terrain matching**: Visual observations are matched against a pre-built terrain or building map, which eliminates unbounded drift at the cost of requiring an up-to-date prior map.
-3. **VIO + UWB**: Ultra-wideband anchors placed in the workspace provide range measurements that bound position drift, provided the environment can be instrumented beforehand.
-4. **VIO + barometer**: Air-pressure changes supply a useful relative-altitude cue, but weather shifts, ambient temperature, and propeller downwash introduce time-varying bias that prevents barometry alone from removing absolute z-axis drift.
+1. **VIO alone**: Navigates using onboard sensors without external aid. Because drift accumulates over time, feasible flight duration depends on maneuver dynamics, scene texture, calibration precision, loop-closure availability, and the system's allowable error budget.
+2. **VIO + terrain matching**: Visual observations are matched against a pre-built terrain or building map (prior map) to bound accumulated drift.
+3. **VIO + UWB**: UWB anchors are pre-deployed in the flight area, and range measurements to each anchor periodically correct drift.
+4. **VIO + barometer**: Relative altitude estimated from air-pressure changes compensates for vertical drift. Because weather shifts, temperature changes, and propeller downwash (prop wash) introduce bias, however, the barometer must be fused with another altitude reference to maintain stable altitude.
 
 ### 12.2.3 Real-Time Constraints
 
-A drone's sensor rates and latency budget cannot be picked from rules of thumb; they follow from peak angular rates and linear accelerations, flight-controller bandwidth, exposure time, estimator runtime, and telemetry delay. The IMU sampling rate must be high enough to avoid aliasing and integration error under aggressive maneuvers, while camera exposure must balance allowable pixel motion against low-light sensor noise. Likewise, the end-to-end state-estimation latency budget must be derived from closed-loop stability analysis and flight testing rather than assuming a universal figure such as 30 ms.
+For drone navigation, sensor sampling rates and the allowable end-to-end latency budget are determined by weighing peak angular acceleration, control-loop bandwidth, camera exposure time, and communication delay together. The IMU must be sampled fast enough to avoid aliasing and excessive integration error. Camera exposure time trades off motion blur at longer exposures against low-light noise at shorter ones, so it is tuned to the operating illumination and flight speed. Likewise, the latency budget from sensor input to state estimate is finalized through closed-loop control stability analysis and actual flight testing.
 
-For high-agility flight with LiDAR, **Point-LIO** lowers latency by updating the state on individual LiDAR points as they arrive instead of waiting for a full scan sweep to finish.
+To handle high-speed maneuvers, another approach discards the scan frame altogether. **Point-LIO** (He et al., Advanced Intelligent Systems 2023) updates the state immediately as each individual LiDAR point arrives rather than waiting for a full scan to accumulate. Doing so avoids intra-scan motion distortion from vehicle motion during a sweep. In the paper's experiments, it achieved 4–8 kHz odometry output and maintained tracking through 75 rad/s rotations beyond the IMU's measurement range. It was also demonstrated in flight aboard a racing drone.
 
-The configuration and quality-gating logic below illustrate how these constraints appear in practice—pairing higher IMU noise densities to reflect airframe vibration with feature-count caps and motion-blur rejection so corrupted frames never enter the estimator:
+The code below concretizes a drone's tight compute budget alongside vibration, exposure, and motion-blur constraints as VIO configuration parameters and frame quality-filtering logic:
 
 ```python
 class DroneVIOConfig:
@@ -203,15 +188,15 @@ def check_image_quality(image, angular_velocity, exposure_time):
 
 ## 12.3 Handheld/Backpack Mapping
 
-Compared with micro aerial vehicles, handheld and backpack-mounted rigs carry more weight and battery power, yet they operate in a different regime altogether—walking through GPS-denied buildings, stairwells, and industrial plants for surveying, Building Information Modeling (BIM), and digital-twin reconstruction.
+While drones focus on meeting strict flight-weight and power constraints, handheld and backpack-mounted mobile mapping rigs focus on building dense 3D maps as a human operator walks through the scene. These maps are used in architectural surveying, Building Information Modeling (BIM), and digital-twin applications.
 
 ### 12.3.1 SLAM as a Service
 
-Commercial mobile mapping platforms package multi-sensor SLAM into turnkey workflows, though their sensor mounts and scanning mechanisms differ considerably:
+Commercial handheld and wearable mapping platforms commonly deployed in the field have the following characteristics:
 
-- **Leica BLK2GO**: A handheld scanner performing real-time SLAM by fusing LiDAR, IMU, and camera streams. Manufacturer accuracy specifications must be read alongside their stated test conditions (scan length, whether loops were closed, and validation methodology) and checked separately against the project criteria in 12.3.2 below.
-- **NavVis VLX**: A wearable backpack rig combining four cameras and LiDAR, tailored to rapid indoor architectural mapping.
-- **GeoSLAM ZEB**: A handheld mobile mapper whose scanning mechanism evolved across hardware generations—early units mounted a 2D LiDAR on a passive spring so walking motion swept the beam, whereas models from ZEB-REVO onward drive the head with a motor.
+- **Leica BLK2GO**: A handheld scanner that performs real-time SLAM while walking by combining LiDAR, IMU, and cameras. Because manufacturer accuracy figures are measured under specific scan lengths, loop-closure conditions, and validation procedures, whether a deployment meets project specifications must be verified separately against the criteria in §12.3.2.
+- **NavVis VLX**: A wearable backpack rig with sensors mounted on the operator's chest and overhead. Per the VLX 3 datasheet, it carries two 32-channel LiDARs and four cameras, covering both indoor and outdoor sites.
+- **GeoSLAM ZEB**: A representative handheld mobile mapping unit. Early models (ZEB1) mounted a 2D LiDAR on a spring so walking motion swept the beam across 3D space, whereas models from the ZEB-REVO onward rotate the scanner head directly with a motor.
 
 Although none of these commercial products publishes its proprietary internal code, the conceptual pipeline below maps their workflow onto open-source methods that fill equivalent functional roles:
 
@@ -229,28 +214,28 @@ Post-processing (cloud cleanup, mesh generation)
 
 ### 12.3.2 Survey-Grade Mapping
 
-Delivering survey-grade maps requires anchoring system design to explicit contract specifications and independent validation procedures:
+For commercial surveying or facility-delivery mapping, contract specifications and validation procedures are established before scanning begins:
 
-- **Absolute accuracy**: Horizontal and vertical error bounds and confidence levels must be specified upfront and verified against independent checkpoints using GNSS, a total station, or ground control points (GCPs) as site conditions dictate.
-- **Relative accuracy**: Loop closure and global pose-graph optimization preserve local geometric consistency across the reconstructed map.
-- **Point density**: Point spacing and completeness follow from minimum target feature size and deliverable requirements; a 1 cm spacing threshold is a project-specific target rather than a universal survey standard.
+- **Absolute accuracy**: Horizontal and vertical error bounds and confidence levels are defined upfront, and results are verified against independent checkpoints placed on site and excluded from the optimization. Reference points are selected from GNSS, total station, or ground control points (GCPs) according to site conditions.
+- **Relative accuracy**: Evaluates how consistently point-to-point distances and local geometry are preserved within the map, with loop closure and global optimization maintaining this internal consistency.
+- **Point density**: Point spacing and allowable gaps are set by the size of the target structure and the intended deliverable; while 1 cm spacing is common on many projects, it is not a universal standard applied across all surveys.
 - **Color quality**: Accurate HDR colorization demands tight hardware time synchronization and precise camera–LiDAR extrinsic calibration.
 
-Even with high-grade sensors, field deployments regularly confront three failure modes that single-modality pipelines struggle to survive:
+In walking-mapping deployments, three physical failure modes frequently arise for the sensor-fusion pipeline:
 
-1. **Degenerate environments**: Featureless corridors and empty rooms starve LiDAR scan matching along the travel direction. Tightly coupled multi-modal systems such as R3LIVE and FAST-LIVO2 counter this drift using camera photometric constraints and inertial preintegration.
-2. **Multi-story buildings**: Without GNSS, vertical (z-axis) drift accumulates as an operator climbs between floors. Revisiting the same floor allows loop closure to collapse the error, whereas single-pass routes with no loops require external vertical constraints such as barometric cues, floor-height or floor-plan priors, or surveyed control points.
-3. **Glass and mirrors**: Transparent panes transmit laser pulses while mirrors produce virtual ghost geometry behind walls, forcing systems to fuse visual cues or filter out specular reflections.
+1. **Degenerate environments**: In spaces lacking geometric features, such as long corridors or empty rooms, LiDAR scan matching alone cannot constrain motion and drift grows rapidly. To avoid this, tightly coupled LiDAR–camera–IMU systems such as R3LIVE and FAST-LIVO2 combine visual texture and inertial measurements to compensate for the missing geometric constraints.
+2. **Multi-story buildings**: Without GNSS, vertical (z-axis) drift accumulates as an operator climbs between floors. Revisiting the same floor allows loop closure to reduce much of the error, whereas single-pass routes with no loops require auxiliary vertical observations such as barometric cues, floor-height or floor-plan priors, or surveyed control points.
+3. **Glass and mirrors**: LiDAR laser beams pass straight through glass panes or reflect off mirrors to generate virtual ghost points at nonexistent locations. Visual cues must therefore be used to supplement transparent or reflective surfaces, or reflection artifacts must be filtered out during post-processing.
 
 ---
 
 ## 12.4 Benchmarks & Evaluation
 
-Because architectural claims mean little without reproducible comparisons across shared sequences, standardized datasets and clearly defined error metrics form the backbone of sensor-fusion engineering.
+Once a sensor-fusion pipeline is built for a platform, its performance must be verified objectively. Quantifying trajectory accuracy, long-term drift accumulation, and robustness under harsh conditions requires shared datasets and clearly defined evaluation metrics.
 
 ### 12.4.1 Major Datasets
 
-The table below summarizes eight widely used benchmarks spanning autonomous driving, aerial flight, construction sites, and handheld campus mapping:
+Representative benchmarks used for standardized comparisons in sensor-fusion and SLAM research break down by environment, platform, and sensor suite as follows:
 
 | Dataset | Year | Environment | Sensors | Features |
 |---------|------|-------------|---------|----------|
@@ -259,52 +244,46 @@ The table below summarizes eight widely used benchmarks spanning autonomous driv
 | **[TUM-RGBD](https://doi.org/10.1109/IROS.2012.6385773)** | 2012 | Indoor | RGB-D | Kinect v1 visual-SLAM sequences and evaluation tools |
 | **TUM-VI** | 2018 | Indoor + outdoor | Stereo, IMU | VIO benchmark. Diverse motion patterns |
 | **[Hilti](https://arxiv.org/abs/2109.11316)** | 2021–2023 challenge editions | Construction sites | LiDAR, Camera, IMU | Industrial-environment-specific. Challenging conditions |
-| **[HeLiPR](https://arxiv.org/abs/2309.14590)** | 2023 | Outdoor (urban) | Heterogeneous LiDAR, IMU, GNSS/INS | For place recognition research across heterogeneous LiDARs. Ouster+Velodyne+Livox+Aeva. Check whether cameras are included in the per-release sensor list |
+| **[HeLiPR](https://arxiv.org/abs/2309.14590)** | 2023 | Outdoor (urban) | 4 heterogeneous LiDARs, IMU, GNSS/INS | For inter-LiDAR place recognition research (Ouster OS2-128, Velodyne VLP-16, Livox Avia, Aeva Aeries II; no cameras) |
 | **[nuScenes](https://arxiv.org/abs/1903.11027)** | 2020 | Outdoor (autonomous driving) | Camera, LiDAR, Radar, GPS/IMU | 1000 scenes, 23-class 3D annotations, 360° surround sensors |
-| **Newer College** | 2020 | Outdoor (campus) | LiDAR, Camera, IMU | New College grounds, Oxford. Handheld single session, many loops |
+| **Newer College** | 2020 | Outdoor (campus) | LiDAR, Camera, IMU | New College grounds, Oxford. Handheld collection, many loops |
 
-Each benchmark tests a distinct operational regime and comes with its own ground-truth caveats:
+Each dataset in the table has distinct strengths and caveats depending on its collection period and target platform:
 
-**KITTI** — Released in 2012, KITTI remains a standard reference for autonomous-driving odometry and SLAM, pairing a Velodyne 64-channel LiDAR with stereo cameras and GPS/IMU. Even so, its sensors are now dated, individual sequences are relatively short, and its GPS/INS reference trajectories do not guarantee centimeter-level accuracy in every segment.
+- **KITTI**: Released in 2012 as a foundational autonomous-driving odometry and SLAM benchmark, providing Velodyne 64-channel LiDAR, stereo cameras, and GPS/IMU data. Because the data were collected in 2011, the sensor specifications are dated. Moreover, its ground truth relies on GPS/INS (OXTS RT3003), so reference trajectory errors can exceed the centimeter level in segments with poor satellite reception.
+- **EuRoC**: A VIO benchmark collected with stereo cameras and an IMU mounted on a micro aerial vehicle (MAV), also used to evaluate ORB-SLAM3 and DROID-SLAM from Chapter 6. Precise ground truth was captured with a Vicon motion-capture system in the Vicon Room and a Leica laser tracker in the Machine Hall. The 11 sequences are graded into easy, medium, and difficult tiers.
+- **Hilti**: A challenge dataset designed to test SLAM robustness on construction sites characterized by dust, low illumination, and frequent structural degeneracy. Because the challenge updated its sensor suite and evaluation rules each year from 2021 to 2023, reported numbers should always be checked against the corresponding year's paper and rules.
+- **HeLiPR**: Released in 2023, this urban dataset was collected with two spinning LiDARs, a non-repetitive-scan LiDAR (Livox Avia), and an FMCW LiDAR (Aeva Aeries II) mounted simultaneously on a single vehicle. It is suited to inter-LiDAR place recognition across sensors with different scan patterns. The same route was driven repeatedly at roughly two-week intervals, including segments overlapping the earlier MulRan dataset.
+- **Newer College**: Collected by walking across the New College, Oxford grounds with a handheld mapping rig. Revisiting the same courtyards multiple times makes it well suited to loop-closure testing, and the data preserve the pronounced motion typical of walking. For long-term appearance changes across seasons, datasets such as Boreas below are more appropriate.
 
-**EuRoC** — Captured on a micro aerial vehicle with stereo cameras and an IMU, EuRoC serves as the classic VIO benchmark. Ground truth comes from either a Vicon motion-capture system or a Leica laser tracker, and its 11 sequences step systematically from easy to medium to difficult motion profiles.
+Since 2022, follow-up benchmarks have pushed measurement precision further or targeted adverse weather and newer sensor modalities. [Hilti-Oxford](https://arxiv.org/abs/2208.09825) (2022) is a construction-site dataset used in the 2022 Hilti challenge, providing millimeter-level ground truth. [Boreas](https://arxiv.org/abs/2203.10168) (Burnett et al., IJRR 2023) repeatedly drove the same route year-round with LiDAR, radar, and cameras, capturing seasonal shifts as well as rain, snow, and night driving.
 
-**Hilti** — Designed for active construction sites, Hilti stresses SLAM pipelines with airborne dust, tool vibration, and repetitive unfinished structures. Challenge editions ran in 2021, 2022, and 2023, with sensor configurations and evaluation rules changing across editions.
-
-**HeLiPR** — Released in 2023, HeLiPR mounts spinning, solid-state, and FMCW LiDARs on the same platform simultaneously, enabling research on inter-LiDAR place recognition across heterogeneous scan patterns.
-
-**Newer College** — Collected in a single walking session across New College, Oxford using a handheld rig, this dataset revisits the same courtyards repeatedly and captures aggressive handheld motion, making it well suited to loop-closure testing. Studying long-term appearance shifts across hours of the day or changing seasons, however, calls for multi-session datasets such as Boreas.
-
-Since 2022, newer benchmarks have broadened coverage to millimeter-grade industrial reference trajectories, multi-season driving, and 4D imaging radar:
-
-- **[Hilti-Oxford](https://arxiv.org/abs/2208.09825)** (2022): A construction-environment SLAM benchmark providing millimeter-level ground truth for the 2022 challenge.
-- **[Boreas](https://arxiv.org/abs/2203.10168)** (Burnett et al. 2023): An autonomous-driving dataset recorded by driving the same route repeatedly across all four seasons with LiDAR, radar, and cameras.
-- **[Snail-Radar](https://arxiv.org/abs/2407.11705)** (Huai et al., IJRR 2025): A multi-platform benchmark evaluating 4D radar odometry and SLAM across diverse environments.
+Meanwhile, [SNAIL Radar](https://arxiv.org/abs/2407.11705) (Huai et al., IJRR 2025) targets 4D radar SLAM. Across three platforms (handheld rig, e-bike, and SUV), it recorded 44 sequences in clear weather, at night, and in heavy rain around the Wuhan University campus and a highway with tunnels. The release also includes baseline evaluations of three radar odometry and three place-recognition methods.
 
 ### 12.4.2 Evaluation Metrics
 
-Evaluating a trajectory requires distinguishing global consistency from local drift: a system with small frame-to-frame error can still accumulate large end-to-end distortion without loop closure, while a globally aligned trajectory may hide jittery local estimates. Two complementary trajectory metrics capture these behaviors.
+Standard metrics for trajectory estimation accuracy divide into two complementary measures: ATE for global consistency and RPE for local drift accumulation.
 
-**ATE (Absolute Trajectory Error)** quantifies the global positional discrepancy between the estimated trajectory and ground truth:
+**ATE (Absolute Trajectory Error)** quantifies the global positional discrepancy between the estimated trajectory and ground truth as an RMSE:
 
 $$\text{ATE} = \sqrt{\frac{1}{N} \sum_{i=1}^{N} \| \text{trans}(\mathbf{T}_{\text{gt},i}^{-1} \cdot \mathbf{T}_{\text{est},i}) \|^2}$$
 
-Before computing ATE, the estimated trajectory is usually aligned to ground truth. Crucially, the allowable alignment transform depends on which degrees of freedom are physically unobservable and what the benchmark protocol specifies—not merely on the sensor name. Sim(3) alignment is used when metric scale is unobservable (as in pure monocular VO), whereas SE(3) alignment is used when scale is observable (as in stereo, LiDAR, or monocular–inertial fusion). Other protocols skip Sim(3) alignment entirely, as in the official KITTI odometry evaluation, or measure raw absolute-coordinate error with no post-hoc alignment at all, as in the survey-grade checks discussed earlier. When Sim(3) alignment is needed, the optimal similarity transform
+Because an estimated trajectory and ground truth may start in different coordinate frames or scales, the two trajectories are usually aligned before computing ATE. Which degrees of freedom are aligned depends on the physical quantities observable by the system and the benchmark protocol. For example, monocular cameras cannot observe absolute scale and are aligned with $\text{Sim}(3)$ to fit a scale factor as well, whereas stereo, LiDAR, and monocular–inertial systems recover metric scale and use only rigid $\text{SE}(3)$ alignment. Note, however, that the official KITTI odometry benchmark uses relative error over travel-distance segments instead of ATE, and cases such as the surveying checks in §12.3.2 skip alignment altogether and measure absolute error directly.
+
+Using Umeyama's algorithm (1991), the optimal alignment transform $\mathbf{S}^*$ in the optimization problem below can be computed in closed form without iteration:
 
 $$\mathbf{S}^* = \arg\min_{\mathbf{S} \in \text{Sim}(3)} \sum_i \| \mathbf{p}_{\text{gt},i} - \mathbf{S} \cdot \mathbf{p}_{\text{est},i} \|^2$$
 
-admits a closed-form solution via the Umeyama algorithm.
-
-**RPE (Relative Pose Error)** instead measures local pose accuracy over fixed intervals, directly exposing odometry drift:
+**RPE (Relative Pose Error)** instead measures local pose accuracy between two timestamps separated by a fixed interval $\Delta$, gauging how fast drift accumulates without loop closure:
 
 $$\text{RPE}(\Delta) = \sqrt{\frac{1}{M} \sum_{i=1}^{M} \| \text{trans}((\mathbf{T}_{\text{gt},i}^{-1} \mathbf{T}_{\text{gt},i+\Delta})^{-1} (\mathbf{T}_{\text{est},i}^{-1} \mathbf{T}_{\text{est},i+\Delta})) \|^2}$$
 
-Here $\Delta$ denotes a frame-index offset: short $\Delta$ captures local odometry accuracy, while long $\Delta$ reflects accumulated drift. Evaluating RPE over fixed travel distances—such as KITTI's 100–800 m segments—requires first stepping forward from each start frame until accumulated path length reaches the target distance and pairing those two frames.
+In the equation above, $\Delta$ is a frame-index offset: a short $\Delta$ exposes frame-to-frame odometry precision, whereas a long $\Delta$ reveals drift accumulated over that span. To evaluate over fixed travel-distance segments (such as 100–800 m in the KITTI benchmark) rather than frame counts, each start frame must first be paired with the end frame where cumulative travel distance reaches the target length.
 
-When a system includes loop closure or relocalization, trajectory metrics are paired with **place recognition metrics**:
-- **Recall@N**: The fraction of queries whose true location appears among the top-N retrieved candidates, with Recall@1 serving as the strictest operating point.
+When a system includes loop closure or relocalization, trajectory metrics are paired with **place recognition** retrieval metrics:
+- **Recall@N**: The fraction of queries whose true location appears among the top-N retrieved candidates from the database. Because the first candidate alone must be correct, Recall@1 is the strictest operating point.
 - **Precision-Recall curve**: The trade-off between retrieval precision and recall as the acceptance threshold varies.
-- **AUC**: The area under the Precision-Recall curve, summarizing retrieval quality across thresholds.
+- **AUC**: The area under the Precision-Recall curve, summarizing retrieval quality as a single scalar across thresholds.
 
 The Python implementation below puts these definitions into code, covering Umeyama alignment in both SE(3) and Sim(3), per-frame ATE, and frame-interval translation and rotation RPE:
 
@@ -436,25 +415,25 @@ def umeyama_alignment(source, target, with_scale=True):
 
 ### 12.4.3 Difficulties of Fair Comparison
 
-Even with shared datasets and identical metric formulas, headline leaderboard numbers can easily mislead if five reporting pitfalls go unchecked:
+Comparing two algorithms solely by placing ATE and RPE numbers from papers or leaderboards side by side can easily mislead. Reading benchmark figures properly requires checking whether five experimental conditions match:
 
-1. **Parameter tuning**: An algorithm's accuracy shifts dramatically with feature thresholds, keyframe spacing, or noise covariances. A score obtained after tuning specifically for one dataset reflects that tuned configuration rather than out-of-the-box generalization, so tuning protocols must be reported alongside the numbers.
-2. **Hardware dependence**: "Real-time" means very different things on a desktop GPU versus an embedded ARM board; runtime claims are meaningless without hardware and thread-count context.
-3. **Completeness**: A system that loses tracking on hard segments and computes ATE only over surviving frames hides its failure rate. **Completeness**—the fraction of sequences or frames successfully tracked—must be reported alongside trajectory error.
-4. **Initialization differences**: In VIO systems, small differences in initialization strategy or stationary warm-up duration can produce noticeably different errors on the exact same sequence.
-5. **Whether loop closure is included**: Results with loop closure enabled must never be compared directly against pure odometry, because closing even one loop can cut global ATE dramatically. Naming conventions are not reliable either: DSO is a pure VO system without loop closure, whereas LDSO adds one, and ORB-SLAM3 can be executed with loop closure disabled—so always verify the actual runtime configuration.
+1. **Parameter tuning**: Even for the same algorithm, numbers vary substantially with feature counts, keyframe intervals, or noise covariance settings. Tuning conditions in the paper must be checked to see whether scores reflect dataset-specific overfitting or fixed parameters across all sequences.
+2. **Hardware**: Claims of "real-time operation" are meaningless without specifying the compute platform. An algorithm running at 30 FPS on a desktop GPU and one meeting real-time bounds on a low-power embedded ARM board solve very different problems.
+3. **Completeness**: Computing ATE only over surviving segments after losing tracking on difficult sections makes error appear artificially low. Trajectory error averages must therefore be reported alongside **completeness** (the fraction of the full sequence or frames tracked through to the end).
+4. **Initialization**: VIO systems differ in initialization strategy and convergence time, so on sequences with little initial motion, delayed initialization or initialization failure can dictate the entire result.
+5. **Whether loop closure is included**: Enabling loop closure and global optimization reduces ATE substantially, so pure odometry and SLAM systems must not be compared on the same footing. For example, DSO is pure odometry without loop closure, whereas LDSO adds loop closure to it, and ORB-SLAM3 can also be run with loop closure disabled via configuration. Comparisons must match the actual runtime configuration rather than judging by system name alone.
 
 ---
 
 ## 12.5 Open-Source Tool Guide
 
-Building and evaluating a sensor-fusion pipeline rarely starts from scratch; a mature ecosystem of open-source solvers, calibration suites, trajectory evaluators, and middleware underpins both academic baselines and deployed systems.
+Practical sensor-fusion pipelines are rarely written from scratch. Combining vetted open-source tools across backend optimization, multi-sensor calibration, trajectory evaluation, and middleware integration is far more effective for both reliability and development speed.
 
 ### 12.5.1 Optimization Libraries
 
-Three nonlinear optimization libraries dominate SLAM backends, differing primarily in how they structure variables and constraints:
+- **GTSAM** (Georgia Tech Smoothing and Mapping): A factor-graph nonlinear optimization library with iSAM2 incremental optimization built in. It provides a C++ core alongside official Python bindings (`gtsam`) and serves as the backend for many SLAM systems, including LIO-SAM. Mapping a problem's probabilistic structure directly onto a factor graph in code is intuitive. In addition, built-in factors such as IMU preintegration and `BetweenFactorPose3` support high development productivity.
 
-**GTSAM** (Georgia Tech Smoothing and Mapping) provides a factor-graph abstraction with built-in iSAM2 incremental smoothing, C++ speed with mature Python bindings (`gtsam`), and rich domain-specific factors that power systems such as LIO-SAM. Its workflow centers on attaching prior, odometry, and loop-closure factors directly to pose nodes, as shown in the minimal 3-pose example below:
+The Python example below illustrates a typical GTSAM workflow that adds a prior factor, odometry factors, and a loop-closure factor to a single graph and solves incrementally with iSAM2:
 
 ```python
 # GTSAM Python usage example (conceptual code)
@@ -526,31 +505,20 @@ def simple_pose_graph_gtsam():
     return result
 ```
 
-**Ceres Solver**, developed by Google, targets general nonlinear least-squares optimization in C++ (with limited Python bindings). Rather than enforcing a factor-graph abstraction, it lets users define residual cost functions directly and supports full automatic differentiation, making it a staple in tightly coupled VIO pipelines such as VINS-Mono.
+- **Ceres Solver**: A general-purpose nonlinear least-squares optimization library developed by Google, serving as the backend for systems such as VINS-Mono. Built in C++, it is inconvenient to call directly from Python. On the other hand, it offers strong automatic differentiation support and lets users assemble problems by adding residual (cost function) blocks directly without a factor-graph abstraction.
+- **g2o** (General Graph Optimization): A C++ graph-optimization library introduced by Kümmerle et al. (ICRA 2011). Built-in vertex and edge types such as `SE2`, `SE3`, and `Sim3` allow problems to be defined directly as graphs of vertices and (hyper-)edges. Whether g2o or GTSAM is faster depends on problem size, variable ordering, sparse linear solver, and build flags, so the choice should be made by benchmarking directly on the target problem.
 
-**g2o** (General Graph Optimization), introduced by Kümmerle et al. (2011), is a C++ library specialized for graph optimization. It ships with predefined vertex and edge types (`SE2`, `SE3`, `Sim3`, and others) under a direct vertex/(hyper-)edge graph model rather than GTSAM's factor hierarchy. Because runtime differences between solvers can flip depending on problem size, variable ordering, sparse linear solver, and compiler build flags, throughput should always be benchmarked on the target graph.
-
-The table below summarizes how the three solvers compare across abstraction, differentiation, incremental solving, and ecosystem support:
-
-| Property | GTSAM | Ceres | g2o |
-|----------|-------|-------|-----|
-| Abstraction level | Factor graph | Cost function | Graph vertex/edge |
-| Automatic differentiation | Partial (Expression-based) | Full | Numerical differentiation by default; automatic differentiation available in some versions |
-| Incremental | iSAM2 | Unsupported | Unsupported |
-| Python support | Good | Limited | Limited |
-| Representative use | LIO-SAM | VINS-Mono | ORB-SLAM |
+A side-by-side comparison of the three libraries' architectures and features is summarized in §4.5.7.
 
 ### 12.5.2 Calibration Tools
 
-Reliable multi-sensor fusion starts with accurate spatial and temporal calibration, supported by three widely used toolkits:
-
-- **Kalibr** (ethz-asl): Performs camera–IMU, camera–camera, and multi-IMU calibration using continuous-time B-spline trajectories and an AprilGrid target; it remains a standard for visual–inertial rigs despite tricky ROS-dependent installation.
-- **OpenCalib** (2022): Offers a suite of target-based and targetless calibration modules tailored to autonomous-driving stacks—covering camera intrinsics, LiDAR–camera, LiDAR–IMU, radar–camera, and LiDAR–LiDAR pairs—though it does not cover every possible combination across all four modalities.
-- **[direct_visual_lidar_calibration](https://arxiv.org/abs/2302.05094)** (Koide et al. 2023): Performs targetless single-shot LiDAR–camera calibration by initializing correspondences with SuperGlue and refining extrinsics via Normalized Information Distance (NID) registration; for sparse spinning LiDARs, an accumulated point cloud may still be needed to reach sufficient point density.
+- **Kalibr** (ethz-asl): The de facto standard for spatio-temporal calibration across camera–IMU, multi-camera, and multi-IMU rigs. Viewing an AprilGrid target, it models sensor trajectories with continuous-time B-splines to estimate extrinsics and time offsets jointly, though its ROS dependency makes installation and building nontrivial in modern environments.
+- **OpenCalib** (2022): An integrated calibration toolkit for autonomous vehicles released by Shanghai AI Lab (arXiv 2205.14087). It provides dedicated tools per sensor pair, spanning camera intrinsics, LiDAR–camera, LiDAR–IMU, radar–camera, and LiDAR–LiDAR (see §3.8.3 for supported pairs and methods). It includes both target-based methods and targetless methods operating in natural scenes.
+- **[direct_visual_lidar_calibration](https://arxiv.org/abs/2302.05094)** (Koide et al. 2023): Performs targetless LiDAR–camera extrinsic calibration by minimizing Normalized Information Distance (NID), an information-theoretic metric. It initializes correspondences with SuperGlue before refining via NID registration, operating single-shot from a single image and a single LiDAR point-cloud batch. For sparse spinning LiDARs, an accumulated point cloud across multiple scans is sometimes used as input.
 
 ### 12.5.3 Evaluation Tools
 
-**evo** (MH Grupp) is the de facto Python toolkit for trajectory evaluation, computing and plotting ATE and RPE across TUM, KITTI, and EuRoC log formats via both CLI commands and a Python API.
+- **evo** (MH Grupp): A Python toolkit for trajectory evaluation that computes and plots ATE and RPE across TUM, KITTI, and EuRoC log formats via both CLI commands and a Python API.
 
 For quick experiment checks from the shell, `evo_ape`, `evo_rpe`, and `evo_traj` handle alignment and plotting directly:
 
@@ -645,13 +613,13 @@ def compare_systems(gt_file, system_files, system_names):
 
 ### 12.5.4 Other Essential Tools
 
-Rounding out the practical engineering stack are four infrastructure and geometry tools that bridge raw sensor drivers, reconstruction, and offline inspection:
+Beyond optimization, calibration, and evaluation, four foundational tools handle sensor data collection as well as 3D processing and verification:
 
-- **ROS 2** (Robot Operating System): Serves as the standard integration middleware for sensor drivers, time synchronization, and inter-process message passing, with most open-source SLAM pipelines shipping as ROS packages.
-- **Open3D**: Provides Python-accessible 3D data structures—point clouds, triangle meshes, and TSDF volumes—alongside geometric primitives such as ICP, RANSAC, FPFH, and interactive visualization.
-- **CloudCompare**: Offers an interactive GUI for point-cloud editing, filtering, downsampling, registration, and cloud-to-cloud (C2C) or cloud-to-mesh (C2M) distance inspection.
-- **COLMAP**: Implements a full Structure-from-Motion (SfM) and Multi-View Stereo (MVS) pipeline, frequently used in sensor fusion to recover camera intrinsics or generate image-based reference maps.
+- **ROS 2** (Robot Operating System): The de facto standard middleware uniting sensor-fusion systems into a single runtime environment. It handles sensor-driver integration, timestamp and message synchronization, and inter-node communication, and most major open-source SLAM pipelines (including LIO-SAM, FAST-LIO2, and VINS-Mono) are distributed as ROS packages.
+- **Open3D**: A 3D data-processing library with a C++ core and a Python API. It provides point-cloud, mesh, and TSDF data structures alongside core geometric algorithms such as ICP, RANSAC, and FPFH, as well as lightweight visualization.
+- **CloudCompare**: Offers an interactive GUI for visually inspecting and editing large point clouds. It computes cloud-to-cloud (C2C) and cloud-to-mesh (C2M) error distances for verifying precision mapping results, and also supports registration, filtering, and downsampling.
+- **COLMAP**: An open-source reconstruction tool implementing Structure-from-Motion (SfM) and Multi-View Stereo (MVS) pipelines. Because it reconstructs precise 3D structure from multi-view photographs alone, it is widely used in sensor fusion to estimate camera intrinsics accurately or generate reference maps for comparison.
 
 ---
 
-These deployed architectures, datasets, metrics, and open-source tools represent the established engineering foundation of multi-sensor fusion. Yet the field is far from static: foundation models, differentiable end-to-end SLAM, persistent scene graphs, cross-modal embeddings, event cameras, and 4D imaging radar are actively reshaping how future systems perceive and remember the world—the **research frontiers** explored in Chapter 13.
+These deployed architectures, benchmarks, and open-source tools all rest on geometric models and probabilistic estimation. Yet classical pipelines alone struggle when tasks require long-term operation in severely changing outdoor environments, acting on human natural-language instructions, or traversing high-speed maneuvers and adverse weather where frame cameras and LiDAR degrade. Extending those boundaries through foundation models, end-to-end learning, temporal spatial memory, and emerging sensors such as event cameras and 4D radar is the next step (→ Chapter 13).

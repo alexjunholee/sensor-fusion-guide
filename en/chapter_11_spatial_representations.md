@@ -1,8 +1,8 @@
 # Chapter 11. Spatial Representations
 
-Once loop closure and global optimization (→ Chapter 10) yield a consistent trajectory, the robot still has to record the world it observed in an enduring **map**. A map is the spatial memory through which a system reasons about its surroundings, and no single data structure serves every purpose equally well: path planners need explicit free and occupied space, view synthesis requires appearance and texture, and high-level task execution demands semantic categories and relational structure.
+Once loop closure and global optimization (→ Chapter 10) yield a consistent pose trajectory, the sensor observations gathered along that path must be recorded into an enduring **map** of the environment's geometric and semantic structure. No single data structure satisfies every robotics workload, so the choice of representation dictates what tasks a robot can perform. Path planners need fast free-and-occupied queries. Simulation and digital-twin rendering require continuous surfaces and texture, while natural-language commands (*"bring the cup from the living-room table"*) rely on semantic categories and spatial relations.
 
-In this chapter, we move upward along that hierarchy of abstraction—from quantitative metric maps (occupancy grids, adaptive voxel trees, and surfels), to continuous surface meshes and distance fields (TSDF, ESDF, and Poisson reconstruction), to neural and Gaussian representations (NeRF-SLAM and 3DGS-SLAM), and finally to semantic 3D scene graphs and long-term maintenance in dynamic environments.
+Spatial representations divide into layers of abstraction. At the geometric base, discrete metric maps such as occupancy grids, voxels, and surfels record occupancy and local surface patches. One layer up, continuous surface meshes via TSDF and Poisson reconstruction and Euclidean signed distance fields (ESDF) recover surfaces and obstacle clearance. Neural and Gaussian learned representations, including NeRF-SLAM and 3DGS-SLAM, couple geometry with differentiable rendering. Above them, 3D scene graphs and open-vocabulary maps handle semantic reasoning, while long-term dynamic maintenance keeps the whole stack current as real environments change.
 
 ---
 
@@ -12,9 +12,9 @@ Metric maps encode the geometry of an environment in quantitative coordinates, l
 
 ### 11.1.1 Occupancy Grid (2D/3D)
 
-An occupancy grid discretizes space into a regular lattice and tracks the probability that each cell is occupied, free, or unknown.
+An occupancy grid discretizes continuous space into regular square (2D) or cubic (3D) cells and stores the probability that each cell is occupied (hit by a sensor beam), free (traversed without a hit), or unknown (unobserved).
 
-**2D occupancy grids** are standard for planar indoor navigation on a single floor. For each cell $m_i$, we update the occupancy posterior $p(m_i \mid z_{1:t})$ recursively as new range scans arrive. Rather than multiplying raw probabilities—which invites floating-point underflow and awkward normalization—we convert probabilities to **log-odds**, turning Bayesian filtering into simple, numerically stable addition:
+**2D occupancy grids** are standard for planar indoor navigation on a single floor. For each cell $m_i$, we update the occupancy posterior $p(m_i \mid z_{1:t})$ recursively as new range scans arrive. Rather than multiplying raw probabilities, which invites floating-point underflow and awkward normalization, we convert probabilities to **log-odds** so Bayesian filtering becomes numerically stable addition:
 
 $$\text{log-odds}(m_i \mid z_{1:t}) = \text{log-odds}(m_i \mid z_{1:t-1}) + \text{log-odds}(m_i \mid z_t) - \text{log-odds}(m_i)$$
 
@@ -22,7 +22,9 @@ where the log-odds mapping is defined as:
 
 $$l(m_i) = \log\frac{p(m_i)}{1 - p(m_i)}$$
 
-While uniform grids work cleanly in 2D, extending them naively to 3D runs into a severe memory bottleneck: covering an $L \times W \times H$ volume at resolution $r$ demands $(L/r)(W/r)(H/r)$ cells. At 5 cm resolution, even a modest 100 m $\times$ 100 m $\times$ 10 m space contains $2000 \times 2000 \times 200 = 8 \times 10^8$ voxels—roughly 3.2 GB just to store one float per cell, before accounting for weights, semantics, or container overhead.
+Setting the prior to $p(m_i) = 0.5$ gives an initial value of $\text{log-odds}(m_i) = 0$.
+
+While uniform grids work cleanly in 2D, extending them naively to 3D runs into a severe memory bottleneck: covering an $L \times W \times H$ volume at resolution $r$ demands $(L/r)(W/r)(H/r)$ cells. At 5 cm resolution, a 100 m $\times$ 100 m $\times$ 10 m space contains $2000 \times 2000 \times 200 = 8 \times 10^8$ voxels, requiring roughly 3.2 GB just to store one 4-byte float per cell before accounting for weights, semantics, or container overhead.
 
 The class below demonstrates log-odds Bayesian updates on a 2D grid using Bresenham ray tracing to mark free cells along each beam and occupied cells at its endpoint:
 
@@ -119,7 +121,7 @@ class OccupancyGrid2D:
 
 Because most of any 3D environment is empty air or unobserved interior, allocating a uniform dense grid wastes memory on regions that carry no geometric detail. Sparse and hierarchical structures solve this by allocating fine cells only where observations require them.
 
-**[OctoMap](https://doi.org/10.1007/s10514-012-9321-0)** (Hornung et al. 2013) stores 3D probabilistic occupancy inside an octree. Space is subdivided recursively into eight octants, and whenever all eight children converge to the same state—entirely occupied or entirely free—they collapse back into their parent node (**pruning**), keeping large uniform regions coarse while preserving fine resolution along object boundaries.
+**[OctoMap](https://doi.org/10.1007/s10514-012-9321-0)** (Hornung et al. 2013) stores 3D probabilistic occupancy inside an octree. It subdivides cubic space recursively into eight octants. Whenever all eight children converge to the same occupancy state, such as hitting the log-odds clamping upper or lower threshold, they collapse into their parent node (**pruning**). This keeps large uniform regions coarse while preserving fine resolution along object boundaries. If contradicting sensor observations arrive later, the pruned parent node splits back into eight children to restore detail.
 
 In practice, OctoMap trades speed for probabilistic generality:
 - **Probabilistic updates**: It updates leaf occupancy using the same additive log-odds formulation as a 2D occupancy grid.
@@ -211,27 +213,27 @@ class SimpleOctreeNode:
 
 Two alternative sparse structures address very different bottlenecks:
 
-- **OpenVDB**: Originating in film VFX, OpenVDB replaces deep binary/octary pointer trees with a shallow, fixed-depth wide hierarchy paired with tile and value compression that omits uniform background space. Because its tree layout and API differ fundamentally from OctoMap, traversal speed depends heavily on the workload, and probabilistic occupancy updates must be layered on at the application level.
-- **ikd-tree** (FAST-LIO2): Designed specifically for real-time LiDAR odometry, the incremental k-d tree inserts individual points in amortized $O(\log n)$ time while maintaining fast spatial neighbor queries. Range-wise deletions are applied lazily and subtrees are rebalanced only when an imbalance criterion triggers, separating their cost from per-point $O(\log n)$ insertion. Rather than maintaining volumetric occupancy, ikd-tree supports three fast geometric primitives:
-  - **Insertion**: Add new LiDAR points incrementally, triggering partial subtree rebalancing only past an imbalance threshold.
-  - **Deletion**: Drop stale map points outside the active local window via lazy range deletion.
-  - **kNN search**: Retrieve nearest map neighbors for incoming scan points to drive real-time point-to-plane registration.
+**OpenVDB** originated in film VFX to handle large-scale smoke and fluid simulations. Unlike an octree that branches recursively without a fixed depth limit, it uses a shallow, fixed-depth wide hierarchy paired with tile compression for uniform background regions. Because its tree layout and primary use cases (robotics occupancy mapping versus general-purpose volumetric grids) differ from OctoMap, neither is universally faster, and probabilistic occupancy updates must be implemented at the application layer.
 
-The table below summarizes how OctoMap and ikd-tree divide along planning versus registration workloads:
+**[ikd-tree](https://arxiv.org/abs/2102.10808)** (Cai et al. 2021) is an incremental k-d tree specialized for fast search over raw 3D point clouds rather than occupancy probabilities. It inserts incoming LiDAR points individually in amortized $O(\log n)$ time and clears stale points outside the active region via lazy range deletion. Whenever an imbalance criterion triggers, a separate background thread rebalances the affected subtree so real-time cycles stay uninterrupted. FAST-LIO2 adopts ikd-tree as its core mapping backend for point-to-plane kNN registration (§7.3.2).
+
+The table below summarizes how OctoMap and ikd-tree differ in practice:
 
 | Property | OctoMap | ikd-tree |
 |------|---------|----------|
 | Data structure | Octree | k-d tree |
-| Probabilistic update | Built-in (log-odds) | None (only point storage) |
-| kNN search | Slow | Fast |
-| Dynamic insertion/deletion | Possible but slow | Point insertion is amortized $O(\log n)$; range deletion and rebalancing carry separate costs |
+| Probabilistic update | Built-in (log-odds) | None (point storage only) |
+| kNN search | Not designed as a search index (slow) | Fast |
+| Dynamic insertion/deletion | Possible via per-observation log-odds update and pruning (slow) | Point insertion in amortized $O(\log n)$; range deletion and rebalancing carry separate costs |
 | Use case | Path planning, exploration | LiDAR odometry map maintenance |
+
+The two data structures serve distinct roles. OctoMap fits obstacle avoidance and autonomous exploration that require probabilistic free-versus-occupied queries, whereas ikd-tree fits odometry scan matching that retrieves thousands of nearest 3D neighbors every frame.
 
 ### 11.1.3 Surfel Maps
 
 Raw point clouds lack local surface orientation, while full triangle meshes are awkward to deform or update incrementally. A **surfel** (surface element) splits the difference: it models each local patch of a surface as an oriented disk $(\mathbf{p}, \mathbf{n}, r, c, w)$ carrying position $\mathbf{p} \in \mathbb{R}^3$, unit normal $\mathbf{n} \in \mathbb{R}^3$, radius $r \in \mathbb{R}^+$, color $c$, and accumulated fusion confidence $w$.
 
-**[ElasticFusion](https://doi.org/10.15607/RSS.2015.XI.001)** (Whelan et al. 2015) uses surfels as the backbone of a real-time dense RGB-D SLAM pipeline built around three operations:
+**[ElasticFusion](https://doi.org/10.15607/RSS.2015.XI.001)** (Whelan et al., RSS 2015) uses surfels as the backbone of a real-time dense RGB-D SLAM pipeline built around three operations:
 
 1. **Frame-to-model tracking**: Align each incoming depth/RGB frame against a rendered prediction of the current surfel map.
 2. **Non-rigid map deformation**: When a loop closure fires, warp the entire surfel collection coherently using an embedded deformation graph rather than rebuilding a voxel grid.
@@ -309,11 +311,15 @@ class SurfelMap:
 
 ## 11.2 Mesh & CAD-level Maps
 
-While occupancy voxels and surfels serve basic navigation and tracking, applications such as physical collision simulation, architectural reconstruction, and manipulation require smooth, connected surfaces. Triangle meshes meet that need—and in online SLAM, they are almost always extracted from an implicit signed-distance field rather than stitched directly from noisy points.
+While occupancy voxels and surfels serve basic navigation and tracking, applications such as physical collision simulation, architectural reconstruction, and manipulation require smooth, connected surfaces. Triangle meshes meet that need, and in online SLAM they are almost always extracted from an implicit signed-distance field rather than stitched directly from noisy points.
 
 ### 11.2.1 TSDF (Truncated Signed Distance Function)
 
-Updating a noisy triangle mesh frame by frame is notoriously brittle, whereas averaging scalar distance values across overlapping depth measurements is trivial. A **TSDF** exploits this insight by storing at every voxel the signed distance to the nearest observed surface along the sensor's line of sight: positive values sit in front of the surface (free space), negative values lie just behind it within a narrow truncation band, and the surface itself emerges cleanly as the zero-crossing iso-surface.
+Updating a noisy triangle mesh frame by frame is notoriously brittle, whereas averaging scalar distance values across overlapping depth measurements is trivial. A **TSDF** exploits this insight by storing at every voxel the signed distance to the nearest observed surface along the sensor's line of sight. The sign encodes where the voxel sits relative to the surface:
+
+- **Positive ($+$)**: in front of the observed surface (free space)
+- **Negative ($-$)**: just behind the surface within a narrow truncation band
+- **Zero crossing ($0$)**: the sign transition itself, marking the reconstructed surface
 
 Note an important distinction from the omnidirectional ESDF introduced in §11.2.2: what online RGB-D fusion maintains is a *projective* TSDF measured along camera rays, truncated to $[-\delta, +\delta]$. In front of a surface, distances are clamped to $+\delta$ and averaged into free space; beyond $-\delta$ behind the surface, voxels are skipped during updates and retain their initial default value. Consequently, a negative TSDF value does not carry the same volumetric occupancy commitment as an occupied voxel in §11.1.
 
@@ -327,7 +333,7 @@ where $W(\mathbf{v})$ is the accumulated voxel weight, $w_{\text{new}}$ is the w
 
 $$d_{\text{new}} = \text{clip}\left(D(\mathbf{u}) - \lambda^{-1}\|\mathbf{v} - \mathbf{c}\|, -\delta, \delta\right), \quad \lambda = \|\mathbf{K}^{-1}\dot{\mathbf{u}}\|$$
 
-Here $D(\mathbf{u})$ is the measured depth at pixel $\mathbf{u}$, $\mathbf{c}$ is the camera center, and $\mathbf{v}$ is the voxel center. Because $D(\mathbf{u})$ measures depth along the optical axis rather than Euclidean ray distance, dividing the ray length $\|\mathbf{v} - \mathbf{c}\|$ by $\lambda$ projects it onto that same optical-axis basis prior to subtraction.
+Here $D(\mathbf{u})$ is the measured depth at pixel $\mathbf{u} = [u, v]^\top$, $\dot{\mathbf{u}} = [u, v, 1]^\top$ is its homogeneous pixel coordinate, $\mathbf{K}$ is the camera intrinsic matrix, $\mathbf{c}$ is the camera center, and $\mathbf{v}$ is the voxel center. Because $D(\mathbf{u})$ measures depth along the optical axis rather than Euclidean ray distance, dividing the ray length $\|\mathbf{v} - \mathbf{c}\|$ by $\lambda$ projects it onto that same optical-axis basis prior to subtraction. In the Python implementation below, transforming voxel centers directly into the camera frame and reading `p_cam[2]` handles this optical-axis projection automatically.
 
 The `TSDFVolume` class below implements projective RGB-D fusion into a dense voxel grid alongside the zero-crossing check used by Marching Cubes mesh extraction:
 
@@ -369,7 +375,6 @@ class TSDFVolume:
             T_camera_to_world: camera pose (4, 4)
         """
         T_world_to_camera = np.linalg.inv(T_camera_to_world)
-        cam_pos = T_camera_to_world[:3, 3]
         
         H, W = depth_image.shape
         fx, fy = K[0, 0], K[1, 1]
@@ -466,38 +471,42 @@ class TSDFVolume:
 
 ### 11.2.2 Voxblox
 
-While a projective TSDF excels at incremental surface reconstruction, it only measures distance along sensor rays and truncates sharply at $\pm \delta$. Gradient-based and optimization-based trajectory planners need something richer: an **ESDF (Euclidean Signed Distance Field)** that reports the true omnidirectional distance to the nearest obstacle at any point in $O(1)$ time, together with smooth spatial gradients pointing directly away from collisions. (Note that sampling-based and search-based planners work directly on occupancy maps, so an ESDF is specifically needed for continuous optimization planners rather than planning in general.)
+While a projective TSDF excels at incremental surface reconstruction, it only measures distance along sensor rays and truncates sharply at $\pm \delta$. Gradient-based and optimization-based trajectory planners need an **ESDF (Euclidean Signed Distance Field)** instead. An ESDF reports the true omnidirectional distance to the nearest obstacle at any point in $O(1)$ time, along with smooth spatial gradients pointing directly away from collisions. Sampling-based and search-based planners such as RRT and A* work directly on occupancy maps, so an ESDF is specifically needed for continuous optimization planners rather than planning in general.
 
-**[Voxblox](https://arxiv.org/abs/1611.03631)** (Oleynikova et al. 2017) bridges incremental mapping and trajectory optimization in three stages:
+**[Voxblox](https://arxiv.org/abs/1611.03631)** (Oleynikova et al., IROS 2017) incrementally builds an ESDF from a TSDF volume. The authors designed this architecture for trajectory-optimization-based local planners on micro aerial vehicles (MAVs), which require continuous obstacle distances and gradients, and demonstrated real-time execution on a single CPU core.
+
+Voxblox operates in three stages:
 
 1. **TSDF integration**: Fuse incoming RGB-D or LiDAR depth scans projectively into hashed voxel blocks.
 2. **Incremental meshing**: Run Marching Cubes exclusively on voxel blocks whose TSDF values changed, keeping mesh updates real time.
-3. **ESDF propagation**: Propagate true Euclidean distances outward from the TSDF surface band via wavefront expansion, yielding omnidirectional obstacle clearance and avoidance gradients everywhere in the workspace.
+3. **ESDF propagation**: Propagate true Euclidean distances outward from the TSDF surface band via wavefront expansion, yielding omnidirectional obstacle clearance everywhere in the workspace.
+
+For continuous trajectory optimization, an ESDF provides two capabilities. Any point along a candidate trajectory can look up its distance to the nearest obstacle in $O(1)$ time. Finite differences across neighboring voxels also yield the spatial gradient pointing away from obstacles.
 
 ### 11.2.3 Poisson Surface Reconstruction
 
-When the goal is a clean, watertight offline mesh from an already-collected oriented point cloud (positions plus surface normals), **Poisson surface reconstruction** casts meshing as a global partial differential equation. Interpreting the oriented normals as samples of the gradient of an interior indicator function $\chi$ (equal to $1$ inside the object and $0$ outside), taking the divergence yields a Poisson equation:
+When the goal is a clean, watertight offline mesh from an already-collected oriented point cloud (positions plus surface normals), **Poisson surface reconstruction** (Kazhdan et al. 2006) casts meshing as a global partial differential equation. If we interpret the oriented normals as samples of the gradient of an interior indicator function $\chi$ (equal to $1$ inside the object and $0$ outside), taking the divergence of that gradient field yields a Poisson equation:
 
 $$\nabla^2 \chi = \nabla \cdot \mathbf{V}$$
 
-where $\mathbf{V}$ is the smoothed normal vector field. Solving this PDE over an adaptive octree and extracting an iso-surface produces smooth, closed meshes. Because it solves a global implicit system, however, Poisson reconstruction depends heavily on accurate normal orientation, octree depth, and screening parameters, and can inadvertently seal doorways or openings that ought to stay open. Its computational cost suits offline post-processing, whereas TSDF meshing remains the natural choice for incremental online depth fusion.
+where $\mathbf{V}$ is the smoothed normal vector field. In Kazhdan et al. (2006), solving this PDE over an adaptive octree and extracting an iso-surface produces smooth, closed meshes. Because it solves a global implicit system, however, Poisson reconstruction depends heavily on accurate normal orientation, octree depth, and screening parameters, and can inadvertently seal doorways or openings that ought to stay open. Its computational cost suits offline post-processing, whereas TSDF meshing remains the natural choice for incremental online depth fusion.
 
 ### 11.2.4 Real-Time Mesh Generation
 
 In practice, SLAM pipelines either extract meshes directly from an incremental TSDF or hand an exported point/surfel map to a downstream mesher:
 
-1. **Voxblox incremental meshing**: Re-evaluating Marching Cubes only over recently modified voxel blocks keeps meshing overhead bounded and sustains real-time updates without reprocessing the entire map.
+1. **Voxblox incremental meshing**: Re-evaluating Marching Cubes only over recently modified voxel blocks (§11.2.2) keeps meshing overhead bounded and sustains real-time updates without reprocessing the entire map.
 2. **FAST-LIVO2 colored point map + post-processing**: FAST-LIVO2 fuses camera intensities during visual updates and can export a dense colored point map, but its online output is a point map rather than a triangle mesh. When a surface mesh is required, verify normal consistency and point density on the exported point cloud before running a separate Poisson or Ball-Pivoting reconstruction pass.
 
 ---
 
 ## 11.3 Neural / Learned Representations
 
-Explicit geometric maps—voxels, surfels, and meshes—store 3D structure directly, which makes geometric queries straightforward but often struggles to synthesize photorealistic views or compress fine appearance smoothly. Neural and learned representations span a distinct spectrum: at one extreme sit purely **implicit** coordinate networks that pack an entire scene into MLP weights; in the middle sit hybrid **feature grids** (multi-resolution hash or hierarchical grids) pairing explicit spatial storage with tiny neural decoders; and at the other extreme sit explicit differentiable primitives such as **3D Gaussians**.
+Explicit geometric maps (voxels, surfels, and meshes) store 3D structure directly, which makes geometric queries straightforward but often struggles to synthesize photorealistic views or compress fine appearance smoothly. Neural and learned representations span a spectrum across three designs. Purely **implicit** coordinate networks pack an entire scene into MLP weights. Hybrid **feature grids**, using multi-resolution hash tables or hierarchical grids, pair explicit spatial storage with tiny neural decoders. At the opposite end, explicit differentiable primitives such as **3D Gaussians** optimize scene geometry directly through gradient descent.
 
 ### 11.3.1 NeRF-SLAM: Neural Implicit + Odometry
 
-**[NeRF](https://arxiv.org/abs/2003.08934) (Neural Radiance Field)** (Mildenhall et al. 2020) models a continuous 3D scene as an MLP mapping spatial location $\mathbf{x} \in \mathbb{R}^3$ and viewing direction $\mathbf{d} \in \mathbb{S}^2$ to view-dependent RGB color $c$ and differential volume density $\sigma$:
+**[NeRF](https://arxiv.org/abs/2003.08934) (Neural Radiance Field)** (Mildenhall et al., ECCV 2020) models a continuous 3D scene as an MLP mapping spatial location $\mathbf{x} \in \mathbb{R}^3$ and viewing direction $\mathbf{d} \in \mathbb{S}^2$ to view-dependent RGB color $c$ and differential volume density $\sigma$:
 
 $$F_\theta: (\mathbf{x}, \mathbf{d}) \to (c, \sigma)$$
 
@@ -505,18 +514,18 @@ Pixel colors emerge by integrating radiance along each camera ray $\mathbf{r}(t)
 
 $$\hat{C}(\mathbf{r}) = \int_{t_n}^{t_f} T(t) \sigma(\mathbf{r}(t)) c(\mathbf{r}(t), \mathbf{d}) \, dt$$
 
-where $T(t) = \exp\left(-\int_{t_n}^{t} \sigma(\mathbf{r}(s)) ds\right)$ tracks accumulated transmittance—the probability that the ray travels from $t_n$ to $t$ without hitting an opaque surface.
+where $T(t) = \exp\left(-\int_{t_n}^{t} \sigma(\mathbf{r}(s)) ds\right)$ tracks accumulated transmittance, the probability that the ray travels from $t_n$ to $t$ without hitting an opaque surface. Because every operation is differentiable, backpropagating the error between the rendered color $\hat{C}(\mathbf{r})$ and the observed pixel color jointly optimizes both the network weights $\theta$ and the camera pose.
 
 While the original NeRF optimized offline from known poses, **NeRF-SLAM** embeds this differentiable renderer inside an online tracking-and-mapping loop:
 
 1. **Tracking**: Optimize the live camera pose by backpropagating photometric and depth rendering residuals through the frozen neural field.
 2. **Mapping**: Update the network weights at the tracked poses using selected keyframes, balancing new scene coverage against replay of earlier keyframes so previously learned rooms do not degrade.
 
-**[iMAP](https://arxiv.org/abs/2103.12352)** (Sucar et al. 2021) demonstrated this concept in real-time handheld RGB-D SLAM using a single MLP as the sole scene representation, reporting 10 Hz tracking and 2 Hz global-map updates via keyframe replay and information-guided pixel sampling. Yet relying on a single monolithic MLP exposes three structural bottlenecks: slow per-iteration optimization, **catastrophic forgetting** when new observations overwrite shared weights, and limited representational capacity in large scenes.
+**[iMAP](https://arxiv.org/abs/2103.12352)** (Sucar et al., ICCV 2021) demonstrated this concept in real-time handheld RGB-D SLAM using a single MLP as the sole scene representation, reporting 10 Hz tracking and 2 Hz global-map updates via keyframe replay and information-guided pixel sampling. Yet relying on a single monolithic MLP exposes three structural bottlenecks: slow per-iteration optimization, **catastrophic forgetting** when new observations overwrite shared weights, and limited representational capacity in large scenes.
 
 To break those bottlenecks, subsequent neural SLAM systems store local geometry in explicit spatial feature grids decoded by tiny MLPs:
-- **Instant-NGP multi-resolution hash grids** partition space into stacked hash tables across coarse-to-fine scales, trading modest memory for orders-of-magnitude faster feature lookup and training.
-- **[NICE-SLAM](https://arxiv.org/abs/2112.12130)** (Zhu et al. 2022, CVPR 2022) replaces iMAP's single MLP with a hierarchical spatial feature grid coupled to pre-trained geometry decoders, localizing updates so large-scale indoor mapping remains stable without forgetting earlier rooms.
+- **Instant-NGP** (Müller et al. 2022) partitions space into multi-resolution hash tables across coarse-to-fine scales, trading modest memory for orders-of-magnitude faster feature lookup and training.
+- **[NICE-SLAM](https://arxiv.org/abs/2112.12130)** (Zhu et al., CVPR 2022) replaces iMAP's single MLP with a hierarchical spatial feature grid coupled to pre-trained geometry decoders, localizing updates so large-scale indoor mapping remains stable without forgetting earlier rooms.
 
 ### 11.3.2 3DGS-SLAM: 3D Gaussian Splatting-Based SLAM
 
@@ -527,13 +536,13 @@ Even with hash grids, NeRF variants still evaluate dozens of samples along every
 - Opacity $\alpha \in [0, 1]$
 - View-dependent color (spherical harmonics coefficients)
 
-Instead of marching rays through a volume, 3DGS projects all Gaussians onto the image plane and alpha-blends them in depth order via tile-based rasterization, enabling real-time rendering under the original paper's scenes, resolutions, and hardware setup.
+Instead of marching rays through a volume, 3DGS projects all Gaussians onto the image plane and alpha-blends them in depth order via tile-based rasterization, enabling real-time novel-view rendering exceeding 30 fps at 1080p resolution on the paper's benchmark setups.
 
-**[Gaussian Splatting SLAM](https://arxiv.org/abs/2312.06741)** (Matsuki et al. CVPR 2024; publicly released as **MonoGS**) brings explicit Gaussians into online SLAM, centering on three coupled tasks:
+**[Gaussian Splatting SLAM](https://arxiv.org/abs/2312.06741)** (Matsuki et al., CVPR 2024; publicly released as **MonoGS**) brings explicit Gaussians into online SLAM, centering on three coupled tasks:
 
 1. **Tracking**: Optimize camera pose directly against photometric and geometric residuals between the splatted image and the incoming frame.
 2. **Mapping**: Maintain map detail by adding new Gaussians in under-reconstructed areas (densification), splitting overly large Gaussians, and pruning transparent or redundant ones.
-3. **Loop closure**: Rigidly or non-rigidly deforming millions of Gaussians to match a corrected pose graph remains an active challenge—and the MonoGS paper itself does not implement loop closure.
+3. **Loop closure**: Rigidly or non-rigidly deforming millions of Gaussians to match a corrected pose graph remains an active challenge, and the MonoGS paper itself does not implement loop closure.
 
 The table below contrasts NeRF-SLAM and 3DGS-SLAM across representation, speed, memory, and loop-closure behavior:
 
@@ -544,15 +553,15 @@ The table below contrasts NeRF-SLAM and 3DGS-SLAM across representation, speed, 
 | Training speed | Slow | Fast |
 | Editability | Hard | Easy (manipulate individual Gaussians) |
 | Memory | Fixed for a single MLP (model size); grows with scene scale for spatial feature-grid variants | Variable (proportional to number of Gaussians) |
-| Loop closure handling | Hard (weight deformation) | Relatively easy at the representation level (Gaussian transformation); full-system implementations remain rare |
+| Loop closure handling | Hard (weight deformation) | Relatively easy at the representation level (Gaussian transformation); for example, [LoopSplat (3DV 2025)](https://arxiv.org/abs/2408.10154) registers 3DGS submaps directly to build loop constraints |
 
 Choosing between learned neural/Gaussian maps and classical TSDF or surfel maps hinges on sensor suite, scene scale, dynamic clutter, and whether photorealistic novel-view synthesis is actually needed. While neural representations jointly optimize geometry and appearance, memory scaling and consistent global loop correction still demand careful evaluation in large-scale, long-running deployments.
 
-Several recent systems illustrate how rapidly this space is moving (2024–2025):
+Systems published in 2024–2025 combine 3DGS or learned geometric priors with online SLAM:
 
-- **[SplaTAM](https://arxiv.org/abs/2312.02126)** (Keetha et al. CVPR 2024): Tracks and maps 3D Gaussians online from RGB-D input, expanding the map selectively using a silhouette mask; depending on the metric and scene, the paper reports up to 2x improvements across camera pose accuracy, reconstruction, and novel-view synthesis.
-- **[MonoGS](https://arxiv.org/abs/2312.06741)** (Matsuki et al. CVPR 2024 Highlight): Runs unified monocular tracking, mapping, and rendering at 3 fps using 3D Gaussians as the sole representation, relying on geometric verification and isotropic regularization to curb monocular depth ambiguities.
-- **[MASt3R-SLAM](https://arxiv.org/abs/2412.12392)** (Murai et al. CVPR 2025): Integrates the MASt3R 3D reconstruction foundation model into real-time SLAM—representing the map directly as dense predicted pointmaps rather than Gaussians—and reports 15 fps dense monocular SLAM without a predefined camera model.
+- **[SplaTAM](https://arxiv.org/abs/2312.02126)** (Keetha et al., CVPR 2024): Tracks and maps 3D Gaussians online from RGB-D input, using a silhouette mask to expand the map only in unobserved areas. Depending on the metric and scene, the paper reports up to 2x improvements across camera pose accuracy, reconstruction, and novel-view synthesis.
+- **[MonoGS](https://arxiv.org/abs/2312.06741)** (Matsuki et al., CVPR 2024 Highlight): Runs unified monocular tracking, mapping, and rendering at 3 fps with 3D Gaussians as the sole scene representation. It uses geometric verification and isotropic regularization to curb monocular depth ambiguities, and operates directly as RGB-D SLAM when a depth sensor is available.
+- **[MASt3R-SLAM](https://arxiv.org/abs/2412.12392)** (Murai et al., CVPR 2025 Highlight): Integrates the MASt3R 3D reconstruction foundation model into real-time SLAM, representing the map directly as dense predicted pointmaps rather than Gaussians. Requiring no predefined camera model beyond a single camera center, it incorporates loop closure and second-order global optimization to achieve 15 fps real-time dense monocular SLAM.
 
 The Python snippet below walks through the core forward pass of 3DGS rendering: projecting each 3D Gaussian's mean and covariance onto the image plane via the pinhole Jacobian (EWA splatting) and compositing depth-sorted splats front-to-back:
 
@@ -688,7 +697,7 @@ def render_gaussians(gaussians, T_world_to_cam, K, image_size):
 
 ## 11.4 Semantic Maps
 
-Geometric and photorealistic maps answer *"where is the surface?"*—yet an autonomous agent also needs to know *"what is it?"* Without semantics, a chair, a closed door, and a load-bearing wall are all indistinguishable triangles. Adding semantic meaning lets a robot reason about object categories, affordances, and human instructions.
+Geometric and photorealistic maps answer *"where is the surface?"*, yet an autonomous agent also needs to know *"what is it?"* Without semantics, a chair, a closed door, and a load-bearing wall are all indistinguishable triangles. Adding semantic meaning lets a robot reason about object categories, affordances, and human instructions.
 
 ### 11.4.1 Object-Level Maps
 
@@ -781,31 +790,35 @@ class ObjectMap:
 
 ### 11.4.2 3D Scene Graph: Hydra & S-Graphs
 
-A flat catalog of isolated objects still misses the structural relationships humans rely on effortlessly: *"the cup sits on a table inside the living room."* A **3D Scene Graph** captures this multi-level organization explicitly, linking low-level metric geometry upward through objects, topological places, rooms, and buildings.
+A flat catalog of isolated objects misses the structural relationships people rely on every day, such as *"the cup sits on a table inside the living room."* A **3D Scene Graph** models this hierarchy explicitly. It connects low-level metric geometry upward through objects, topological places, rooms, and buildings.
 
-**[Hydra](https://arxiv.org/abs/2201.13360)** (Hughes et al. 2022) was an early open-source system to construct a multi-layer 3D scene graph incrementally online and deform all layers consistently when a loop closure fires. Its hierarchy spans five layers:
+**[Hydra](https://arxiv.org/abs/2201.13360)** (Hughes et al., RSS 2022) was an early open-source system to build a multi-layer 3D scene graph incrementally online. When a loop closure fires, it applies an embedded deformation graph to adjust every layer consistently, which the paper introduces as the first algorithm to optimize an entire 3D scene graph upon loop closure. Its hierarchy spans five layers:
 
 | Layer | Contents | Construction method |
 |-------|------|-----------|
 | 1 | Metric-Semantic 3D Mesh | TSDF integration + semantic segmentation |
-| 2 | Objects & Agents | 3D bounding box detection |
+| 2 | Objects & Agents | Objects: Euclidean clustering of semantically labeled mesh vertices (centroid and bounding box); Agents: robot trajectory pose graph |
 | 3 | Places (topological) | Extracted from GVD (Generalized Voronoi Diagram) |
-| 4 | Rooms | Community detection on the place graph |
-| 5 | Buildings | Higher-level grouping of rooms |
+| 4 | Rooms | Place-graph dilation + community detection |
+| 5 | Buildings | Single building node connected to all rooms (the paper assumes a single building) |
 
 To make navigation and structural reasoning practical online, Hydra builds the topological **Places** and **Rooms** layers directly from obstacle geometry:
 
-- **Building the Places layer**: Starting from the TSDF, Hydra computes an ESDF and incrementally extracts its **Generalized Voronoi Diagram (GVD)**—the locus of points equidistant from two or more nearest obstacles, where graph vertices sit equidistant from four or more obstacles (while points equidistant from three obstacles trace 3D GVD edges). Because those loci maximize local obstacle clearance, turning GVD vertices into place nodes and GVD edges into traversability links yields a sparse, collision-safe topological map ready for path planning.
-- **Detecting rooms from clearances**: Because doorways and hallways pinch clearance down to narrow bottlenecks, each place node's distance to its nearest obstacle provides a natural geometric cue for room boundaries. Hydra sweeps a clearance threshold upward (dilation) to sever narrow doorway links, inspects the connected-component count of the surviving subgraph at each threshold, and takes the components of the largest subgraph whose component count equals the median across thresholds as room seeds; modularity-based community detection initialized from those seeds then assigns every remaining threshold-removed place node to a room.
-- **Hierarchical loop closure**: Hydra also feeds the scene graph back into localization. Descriptors drawn from the place and object layers narrow down loop candidates, and TEASER++ verifies 3D registration across the paired subgraphs—yielding more detected loops and higher accuracy in Hydra's reported experiments than appearance-only BoW retrieval.
+- **Building the Places layer**: Starting from the TSDF, Hydra computes an ESDF and extracts its **Generalized Voronoi Diagram (GVD)**, the set of voxels equidistant from two or more nearest obstacles that forms a skeleton through free passages. It selects GVD voxels equidistant from four or more obstacles, along with voxels matching corner templates, as `place` nodes. Flood-fill labeling then links neighboring nodes with candidate edges, inserting a midpoint node whenever a straight edge drifts too far from the GVD skeleton and risks intersecting an obstacle. The resulting subgraph serves as a collision-safe topological map.
+- **Detecting rooms from clearances**: Because doorways and narrow corridors pinch obstacle clearance down to bottlenecks, Hydra dilates obstacle boundaries across 10 uniform thresholds between $0.45\text{ m}$ and $1.2\text{ m}$ and temporarily drops `place` nodes below each radius to sever narrow links. It counts the connected components at each step, selects the largest subgraph whose component count equals the median across thresholds as room seeds, and assigns the remaining nodes via greedy modularity community detection.
+- **Hierarchical loop closure**: Hydra also feeds the scene graph back into localization. It attaches DBoW2 appearance descriptors to the agent layer and graph descriptors summarizing nearby objects and places to higher layers. Candidate loops are verified bottom-up: the system first tries visual RANSAC, and if lighting changes break visual matching, it falls back to TEASER++ 3D registration over surrounding object nodes, discarding a candidate only when both fail. In Hydra's reported experiments, this hierarchical check detects more loops with higher precision than BoW or visual feature matching alone.
 
-Whereas Hydra builds the scene graph atop SLAM and deforms it upon loop closure, **S-Graphs** (Situational Graphs) pushes hierarchy directly *inside* factor-graph optimization: structural elements such as rooms, walls, and floors become explicit factor-graph variables coupled to robot poses, improving both trajectory accuracy and structural consistency simultaneously.
+Whereas Hydra builds the scene graph atop SLAM and deforms it upon loop closure, **S-Graphs** (Situational Graphs) pushes hierarchy directly *inside* factor-graph optimization. Structural elements such as rooms, walls, and floors become explicit state variables in the factor graph, jointly optimizing robot trajectory and building geometry from the start.
 
 ### 11.4.3 Open-Vocabulary Semantic Mapping
 
-Closed-set detectors lock a semantic map to a fixed taxonomy—such as COCO's 80 categories—making them blind to novel items. **Open-vocabulary semantic mapping** lifts that ceiling by indexing 3D space with vision-language embeddings so users can query arbitrary natural-language phrases at runtime.
+Closed-set detectors lock a semantic map to a fixed taxonomy (such as COCO's 80 categories), making them blind to novel items. **Open-vocabulary semantic mapping** lifts that ceiling by indexing 3D space with vision-language embeddings so users can query arbitrary natural-language phrases at runtime.
 
-During mapping, the system extracts CLIP image features for each observed frame or segmented region and attaches them to the corresponding 3D points. When a user later searches for *"red fire extinguisher,"* the CLIP text encoder embeds the query into the same shared space, and cosine similarity surfaces the highest-scoring 3D locations—even if the robot never trained on a dedicated extinguisher class. Keep in mind that only models trained with an aligned vision-language objective like CLIP share a text embedding space; self-supervised visual features such as DINO cannot answer text queries directly, though they often serve alongside CLIP as a separate channel for sharper segmentation or cross-view consistency.
+During mapping, the system extracts CLIP image features for each observed frame or segmented region and attaches them to the corresponding 3D points. When a user later searches for *"red fire extinguisher"* or *"coffee mug next to the laptop,"* the CLIP text encoder maps the phrase into the same embedding space. Cosine similarity against the stored 3D feature vectors then retrieves the highest-scoring 3D locations without any predefined class list.
+
+Only models trained with an aligned vision-language objective like CLIP share a text embedding space. Self-supervised visual features such as DINO cannot answer text queries directly. Instead, they often serve alongside CLIP as an auxiliary channel for sharper segmentation or cross-view consistency.
+
+For household service robots operating among arbitrary unlabeled objects, or exploration robots navigating unpredictable disaster sites, this open-vocabulary query capability provides critical flexibility.
 
 The `OpenVocabSemanticMap` class below sketches how 3D points store normalized CLIP embeddings and answer free-text queries by cosine similarity:
 
@@ -936,23 +949,23 @@ def detect_changes(occupancy_map, current_scan, robot_pose, threshold=0.3):
     return new_objects, removed_objects
 ```
 
-Beyond raw geometry, **semantic change detection** tracks shifts in an object's state or placement—distinguishing, for example, a moved chair or an opened door from structural walls.
+Beyond raw geometry, **semantic change detection** tracks shifts in an object's state or placement, distinguishing, for example, a moved chair or an opened door from structural walls.
 
 ### 11.5.2 Map Maintenance: Retention Strategies
 
 Because finite onboard memory cannot archive every scan forever, long-term mapping relies on explicit retention policies:
 
-- **Recency weighting**: Weight recent observations more heavily than older ones—for instance, by exponentially decaying accumulated TSDF weights so obsolete geometry gradually gives way to fresh measurements.
-- **Semi-static classification**: Partition map elements by expected permanence: **static** structure (walls, floors, buildings) stays permanent, **semi-static** objects (furniture, parked vehicles) refresh periodically, and **dynamic** actors (pedestrians, moving cars) never enter the persistent map.
+- **Recency weighting**: Weight recent observations more heavily than older ones, for instance by applying a time-decay factor to accumulated TSDF weights $W(\mathbf{v})$ so obsolete surface records gradually give way to fresh measurements.
+- **Semi-static classification**: Partition map elements into three permanence tiers. **Static** structure such as walls, floors, and pillars stays permanent. **Semi-static** objects such as chairs, delivery boxes, and parked cars carry last-seen timestamps for periodic refresh and cleanup, while **dynamic** actors such as pedestrians and moving cars never enter the static map.
 - **Multi-experience mapping**: Store multiple visual or geometric "experiences" of the same place across varying lighting conditions, weather, or seasons, selecting the experience closest to current conditions during localization.
 
 ### 11.5.3 Handling Dynamic Objects
 
 Moving agents such as pedestrians and vehicles damage SLAM in two distinct ways: tracking features on a moving person corrupts ego-motion estimation, while baking transient points into the map leaves behind "ghost obstacles" that block future planning. Systems counter both failure modes through four complementary techniques:
 
-1. **Semantic filtering**: Mask out known dynamic classes (people, vehicles) prior to feature tracking and map integration.
-2. **Geometric consistency checks**: Flag points as dynamic when they should remain visible under predicted camera motion yet violate epipolar or reprojection residuals. Crucially, disappearance alone does not prove motion—static landmarks also drop out when they exit the field of view, fall behind static occlusion, or fail descriptor matching—so the test must combine visibility reasoning with reprojection error.
-3. **Background subtraction**: In volumetric TSDF maps, identify voxels that flip repeatedly along a free → occupied → free cycle as transient motion.
+1. **Semantic filtering**: Mask out known dynamic classes (people, cars, bicycles) prior to feature tracking and map integration. Note, however, that potentially movable classes such as parked cars will also be discarded even when they are stationary and helpful for localization.
+2. **Geometric consistency checks**: Flag points whose new positions cannot be explained geometrically under predicted ego-motion. Disappearance alone does not prove motion, because static landmarks also drop out when they exit the field of view, fall behind static occlusion, or fail descriptor matching; the check must therefore combine visibility reasoning with reprojection residuals.
+3. **Background subtraction**: In TSDF or occupancy grids, identify voxels that transition along a free → occupied → free cycle within a short window and remove them as transient dynamic objects.
 4. **Joint SLAM and multi-object tracking (SLAM + MOT)**: Rather than discarding moving objects entirely, track them with dedicated dynamic state variables so the system estimates both its own pose and surrounding object trajectories.
 
 The `DynamicMapManager` class below shows a simple semantic routing scheme that separates static structure, time-stamped semi-static objects with expiration cleanup, and tracked dynamic trajectories:
@@ -1040,4 +1053,6 @@ class DynamicMapManager:
 
 ---
 
-No single representation wins across every robotics workload, which is why modern systems layer them hierarchically—planning collision-free paths over OctoMap or ESDFs, reconstructing detailed appearance with surfels or 3D Gaussians, and answering high-level queries through semantic scene graphs. With all the core algorithmic building blocks now in place—from sensor modeling and state estimation through loop closure and spatial mapping—we turn in Chapter 12 to how complete autonomous-driving, drone, and handheld platforms integrate and benchmark these pieces in the real world (→ Chapter 12).
+Deployed robotic systems typically layer multiple spatial representations by task. They plan collision-free paths over OctoMap or ESDFs, render textured appearance with surfels or 3D Gaussians, and query 3D scene graphs and open-vocabulary layers for high-level task instructions.
+
+On physical platforms such as autonomous vehicles, drones, and handheld scanners, spatial representations operate alongside sensor modeling, calibration, state estimation, odometry, place recognition, and loop closure. Integrating those modules into an end-to-end pipeline under compute, power, and latency constraints, and evaluating them on standardized benchmarks, is the focus next (→ Chapter 12).

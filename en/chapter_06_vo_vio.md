@@ -1,32 +1,28 @@
 # Chapter 6. VO and VIO
 
-Visual Odometry (VO) and Visual-Inertial Odometry (VIO) bring together the state estimation machinery of Chapter 4 and the visual correspondence pipelines of Chapter 5 (→ Chapters 4, 5). Where Chapter 5 asked how to match pixels and features across views, this chapter asks how to turn those correspondences—and, when available, inertial measurements—into a continuous 6-DoF camera trajectory.
+Visual Odometry (VO) combines visual correspondence across consecutive camera frames (→ Chapter 5) with state estimation (→ Chapter 4) to recover a camera's 6-DoF ego-motion trajectory in real time. Visual-Inertial Odometry (VIO) adds IMU measurements to recover metric scale for a single camera and maintain tracking through rapid rotations or motion blur.
 
-Pure VO estimates a camera's ego-motion from images alone. Adding an IMU turns the system into VIO, which recovers metric scale for a single camera and bridges brief visual dropouts during rapid motion or textureless stretches. The two families share a common heritage, yet they diverge sharply in internal structure and design trade-offs.
+The term "Visual Odometry" was coined by [Nistér et al. (2004)](https://doi.org/10.1109/CVPR.2004.1315094), by analogy with wheel odometry that tracks distance from wheel rotations, to describe estimating motion from camera images. Their paper established real-time ego-motion pipelines for both stereo and monocular cameras. The stereo pipeline triangulated 3D landmarks from left–right pairs and recovered inter-frame rigid-body motion with a 3-point solver. The monocular pipeline instead estimated the Essential Matrix using a 5-point algorithm. Two decades later, that sequence of feature detection, correspondence matching, RANSAC outlier rejection, and motion estimation remains the core structure of feature-based VO.
 
-Modern VO traces back to [Nistér et al. (2004)](https://doi.org/10.1109/CVPR.2004.1315094), who coined the term "Visual Odometry" and demonstrated real-time ego-motion estimation for both stereo and monocular cameras. Their stereo pipeline triangulated 3D landmarks from left–right pairs and recovered inter-frame rigid-body motion via a 3-point solver, whereas their monocular pipeline estimated the Essential Matrix with a 5-point algorithm. Two decades later, that core progression—feature detection, correspondence matching, RANSAC outlier rejection, and motion estimation—still underpins feature-based VO.
-
-Across this landscape, VO and VIO architectures divide along three primary axes:
+VO and VIO systems divide along three main design axes:
 
 1. **Feature-based vs. Direct**: whether the estimator extracts and matches discrete geometric primitives (corners, edges) or minimizes residuals directly over raw pixel intensities.
 2. **Filter vs. Optimization**: whether the backend propagates a recursive Kalman-filter state or solves nonlinear least squares over a sliding window of keyframes.
 3. **Loosely coupled vs. Tightly coupled**: whether visual and inertial pipelines produce separate estimates that are merged downstream, or combine raw image and IMU residuals inside a single joint estimator.
 
-Different combinations along these three axes yield distinct system architectures, computational footprints, and failure modes.
-
 ---
 
 ## 6.1 Feature-based Visual Odometry
 
-Feature-based VO converts each incoming image into a sparse set of repeatable geometric landmarks, tracks or matches them across frames, and recovers camera motion from projective geometry. Because this paradigm has matured over decades, its failure modes and numerical behavior are thoroughly understood—which is why production-grade reference systems such as ORB-SLAM3 continue to build on it.
+Feature-based VO extracts geometric keypoints from each image and matches them across frames to recover motion. Because feature extraction and motion estimation are cleanly separated into distinct stages, each step's behavior and failure modes are straightforward to diagnose, which is why open-source reference systems such as ORB-SLAM3 rely on this architecture.
 
 ### 6.1.1 Frontend: Detection, Tracking, Outlier Rejection
 
-The visual frontend transforms raw pixel arrays into reliable geometric correspondences across time through three stages: detecting salient points, associating them between frames, and purging false matches.
+The visual frontend extracts geometric correspondences across tens of image frames per second through three stages: **detection** of trackable points, **tracking** of those points across consecutive frames, and **outlier rejection** to remove false matches.
 
 **Feature Detection**
 
-A good visual feature must exhibit high *repeatability*: the projection of the same physical 3D point should be re-detected reliably even as viewpoint and illumination shift. Geometrically, a point along a straight edge suffers from the aperture problem—motion parallel to the edge cannot be observed—so trackers seek corners where image intensity changes sharply in two orthogonal directions.
+A good visual feature must exhibit high *repeatability*: the projection of the same physical 3D point should be re-detected reliably even under slight viewpoint shifts. Geometrically, a point along a straight edge suffers from the aperture problem (motion parallel to the edge cannot be observed), whereas a **corner** where two edges meet produces sharp intensity change under any small patch shift.
 
 The Harris corner detector formalizes this intuition using the local autocorrelation matrix (second-moment matrix) $\mathbf{M}$ summed over an image patch $W$ with weights $w(x,y)$:
 
@@ -36,21 +32,21 @@ Here $I_x$ and $I_y$ denote the horizontal and vertical image gradients. Geometr
 
 $$R = \det(\mathbf{M}) - k \cdot \text{tr}(\mathbf{M})^2 = \lambda_1\lambda_2 - k(\lambda_1 + \lambda_2)^2$$
 
-When speed is paramount, FAST (Features from Accelerated Segment Test) replaces gradient convolutions with direct intensity comparisons. A candidate pixel $p$ is classified as a corner if at least $n$ contiguous pixels (typically $n=9$) on a radius-3 Bresenham circle of 16 surrounding pixels are all brighter or all darker than $p$ by a margin. While a quick four-point pre-test on pixels 1, 5, 9, and 13 works as a shortcut for $n=12$, it does not hold for $n=9$; instead, a learned decision tree orders the pixel tests to reject non-corners early. FAST's speed advantage over Harris depends on implementation and hardware, and raw FAST lacks both orientation and scale invariance.
+In real-time SLAM, however, extracting thousands of features per frame within milliseconds makes even gradient-matrix computation costly. FAST (Features from Accelerated Segment Test) cuts this cost by comparing the center pixel's intensity only against 16 pixels on a surrounding circle. The original paper's $n$ threshold and pre-test are detailed in §5.2.1, while OpenCV defaults to $n=9$ (`TYPE_9_16`). Extensions such as ORB supply the rotation and scale invariance missing from raw FAST.
 
-ORB (Oriented FAST and Rotated BRIEF) bridges that gap by pairing FAST detection with an orientation estimate and steering the binary BRIEF descriptor accordingly, producing compact features well suited to real-time SLAM. Patch orientation comes from the intensity centroid:
+ORB (Oriented FAST and Rotated BRIEF) pairs FAST corners with an orientation estimate and rotates the binary BRIEF descriptor accordingly, keeping the descriptor consistent under camera rotation. Patch orientation comes from the intensity centroid:
 
 $$\theta = \text{atan2}(m_{01}, m_{10}), \quad m_{pq} = \sum_{x,y} x^p y^q I(x,y)$$
 
-To achieve scale invariance as the camera approaches or recedes from surfaces, the ORB-SLAM family extracts ORB features across an image pyramid (typically 8 levels with a scale factor of 1.2).
+To handle scale changes as the camera moves toward or away from surfaces, features must be extracted across a multi-resolution image pyramid. [ORB-SLAM (Mur-Artal et al., 2015)](https://arxiv.org/abs/1502.00956) uses an 8-level pyramid with a scale factor of 1.2 by default.
 
 **Feature Tracking**
 
 Once features are detected, two complementary strategies establish correspondences across frames:
 
-1. **Descriptor matching**: Features are detected independently in each frame and paired by descriptor distance (Hamming distance for binary descriptors such as ORB, L2 distance for floating-point descriptors). ORB-SLAM3 follows this route, using a DBoW2 vocabulary tree to narrow candidate matches and keep matching fast.
+1. **Descriptor matching**: Features are detected independently in each frame and paired by descriptor distance (Hamming distance for binary descriptors such as ORB, L2 distance for floating-point descriptors). ORB-SLAM3 follows this route, using a DBoW2 vocabulary tree (→ §9.2.1) to narrow candidate matches and keep matching fast.
 
-2. **Optical Flow Tracking**: The Lucas-Kanade (LK) tracker—used by VINS-Mono—follows each corner from the previous frame into the current image without re-extracting descriptors. Assuming that a physical surface point maintains constant brightness over a small time step $\Delta t$,
+2. **Optical Flow Tracking**: The Lucas-Kanade (LK) tracker (used by VINS-Mono) follows each corner from the previous frame into the current image without re-extracting descriptors. Assuming that a physical surface point maintains constant brightness over a small time step $\Delta t$,
 
 $$I(x + u, y + v, t + \Delta t) = I(x, y, t)$$
 
@@ -74,13 +70,13 @@ In the 2D-2D case, valid correspondences between normalized image coordinates $\
 
 $$\mathbf{p}_2^T \mathbf{E} \mathbf{p}_1 = 0$$
 
-Matches that violate this condition beyond a geometric tolerance are discarded as outliers.
+Because sensor noise prevents the right-hand side from equaling zero exactly on real images, matches whose derived geometric error (such as Sampson distance) exceeds a tolerance threshold are discarded as outliers.
 
-When initializing a monocular map, ORB-SLAM3 estimates both a Fundamental Matrix $\mathbf{F}$ and a planar Homography $\mathbf{H}$ in parallel, choosing between them according to their relative model scores. Note that choosing $\mathbf{H}$ on planar scenes is *not* because $\mathbf{H}$ has fewer parameters—in fact, $\mathbf{F}$ has 7 degrees of freedom whereas $\mathbf{H}$ has 8. Rather, when all observed 3D points lie on a single plane (or when the camera undergoes pure rotation), $\mathbf{F}$ becomes geometrically degenerate and is no longer uniquely determined.
+Initializing a monocular map from 2D–2D correspondences alone also faces a geometric degeneracy. When all observed 3D points lie on a single plane (such as a wall or floor) or when the camera undergoes pure rotation, the 7-DoF Fundamental Matrix $\mathbf{F}$ no longer uniquely determines the underlying transformation. To avoid this failure, ORB-SLAM3 estimates both $\mathbf{F}$ and an 8-DoF planar Homography $\mathbf{H}$ in parallel, then compares the ratio of their reprojection scores to select $\mathbf{H}$ for planar scenes and $\mathbf{F}$ for general 3D scenes.
 
 ### 6.1.2 Backend: PnP, Motion-only BA, Local BA
 
-With clean correspondences from the frontend, the backend recovers camera poses and 3D scene structure in three stages—progressing from a fast minimal pose estimate, to single-frame pose refinement, to joint optimization over a local window of keyframes and landmarks.
+With clean correspondences from the frontend, the backend recovers camera poses and 3D scene structure in three stages: a fast minimal pose estimate (PnP), single-frame pose refinement (Motion-only BA), and periodic joint optimization over a local window of keyframes and landmarks (Local BA).
 
 **PnP (Perspective-n-Point)**
 
@@ -114,15 +110,15 @@ The term "bundle" refers to the bundles of light rays converging from each 3D la
 
 $$\begin{bmatrix} \mathbf{H}_{cc} & \mathbf{H}_{cp} \\ \mathbf{H}_{pc} & \mathbf{H}_{pp} \end{bmatrix} \begin{bmatrix} \delta\boldsymbol{\xi} \\ \delta\mathbf{p} \end{bmatrix} = \begin{bmatrix} \mathbf{b}_c \\ \mathbf{b}_p \end{bmatrix}$$
 
-Crucially, $\mathbf{H}_{pp}$ is block-diagonal with one $3\times 3$ block per landmark because 3D points do not interact directly with one another. Inverting $\mathbf{H}_{pp}$ is therefore trivial, and eliminating $\delta\mathbf{p}$ via the Schur complement collapses the system to:
+Because 3D points do not interact directly with one another, $\mathbf{H}_{pp}$ is block-diagonal with one $3\times 3$ block per landmark. Inverting $\mathbf{H}_{pp}$ is therefore trivial, and eliminating $\delta\mathbf{p}$ via the Schur complement collapses the system to:
 
 $$(\mathbf{H}_{cc} - \mathbf{H}_{cp}\mathbf{H}_{pp}^{-1}\mathbf{H}_{pc})\delta\boldsymbol{\xi} = \mathbf{b}_c - \mathbf{H}_{cp}\mathbf{H}_{pp}^{-1}\mathbf{b}_p$$
 
-This reduced system scales only with the number of keyframes—completely independent of the number of 3D points—allowing local BA to optimize tens of thousands of landmarks near real time.
+This reduced system scales only with the number of keyframes, independent of the number of 3D points, allowing local BA to optimize tens of thousands of landmarks near real time.
 
 ### 6.1.3 ORB-SLAM3 Architecture Deep Dive
 
-[ORB-SLAM3 (Campos et al., 2021)](https://doi.org/10.1109/TRO.2021.3075644) stands as a comprehensive reference architecture for feature-based visual and visual-inertial SLAM. Within a unified codebase, it handles monocular, stereo, and RGB-D cameras—with or without an IMU—under both pinhole and Kannala-Brandt fisheye projections.
+[ORB-SLAM3 (Campos et al., 2021)](https://doi.org/10.1109/TRO.2021.3075644) stands as a comprehensive reference architecture for feature-based visual and visual-inertial SLAM. Within a unified codebase, it handles monocular, stereo, and RGB-D cameras, with or without an IMU, under both pinhole and Kannala-Brandt fisheye projections.
 
 **Overall Architecture**
 
@@ -130,11 +126,16 @@ To separate frame-rate pose tracking from heavier map refinement and global loop
 
 1. **Tracking Thread**: extracts ORB features from every incoming frame, matches them against projected local map points, refines the pose with motion-only BA, and decides whether the frame warrants creating a new keyframe.
 2. **Local Mapping Thread**: inserts new keyframes, triangulates fresh 3D map points across co-visible views, runs local BA (or local visual-inertial BA), and culls redundant keyframes and unstable points to keep map size bounded.
-3. **Loop Closing & Map Merging Thread**: queries a DBoW2 bag-of-words database to detect revisited places or overlaps with earlier sub-maps, verifies candidate matches geometrically in Sim(3) (monocular) or SE(3) (stereo/VI), and runs pose-graph optimization followed by global BA to eliminate accumulated drift.
+3. **Loop Closing & Map Merging Thread**: queries a DBoW2 bag-of-words database to detect revisited places or overlaps with earlier sub-maps and verifies candidate matches geometrically in Sim(3) (monocular) or SE(3) (stereo/VI). Once a loop is confirmed, it runs pose-graph optimization followed by global BA to eliminate accumulated drift.
 
 **Tracking Thread in Detail**
 
-At each frame, the tracking thread executes a tight four-step loop. It first predicts an initial pose from the previous frame using either a constant-velocity motion model or IMU preintegration. Projecting local map points into the image with that prediction narrows the ORB search window for fast correspondence matching. Motion-only BA then refines the 6-DoF pose against those matches, after which the thread triggers keyframe insertion if enough frames have elapsed, the fraction of tracked map points has dropped below a threshold, and sufficient map points remain visible to anchor the new keyframe.
+At each incoming frame, the tracking thread executes four steps to finalize the pose:
+
+1. Predict an initial pose from the previous frame using a constant-velocity motion model or IMU preintegration.
+2. Project local 3D map points into the current image using that prediction, then match ORB descriptors within a small search radius around each projection.
+3. Refine the 6-DoF pose against those matches via motion-only BA.
+4. Decide whether to insert a new keyframe. A frame becomes a keyframe when enough frames have elapsed since the last one or the ratio of tracked map points drops below a threshold, provided sufficient map points remain visible in the current view.
 
 **Visual-Inertial Mode**
 
@@ -146,7 +147,7 @@ Each keyframe carries its pose, world velocity, and gyroscope/accelerometer bias
 
 $$\mathbf{x}_k = [{}^W\mathbf{R}_k, {}^W\mathbf{p}_k, {}^W\mathbf{v}_k, \mathbf{b}_k^g, \mathbf{b}_k^a]$$
 
-Between consecutive keyframes $k$ and $k+1$, the preintegrated inertial measurements (→ §4.6)
+Between consecutive keyframes $k$ and $k+1$, the preintegrated inertial measurements (→ §4.6.2)
 
 $$\Delta\mathbf{R}_{k,k+1}, \quad \Delta\mathbf{v}_{k,k+1}, \quad \Delta\mathbf{p}_{k,k+1}$$
 
@@ -158,11 +159,11 @@ $$\mathbf{e}^{\text{IMU}}_{\Delta p} = \mathbf{R}_k^T(\mathbf{p}_{k+1} - \mathbf
 
 **Multi-Map System (Atlas)**
 
-Earlier VO/SLAM pipelines often discarded the active map or froze whenever severe motion blur, occlusion, or rapid rotation broke visual tracking. ORB-SLAM3 resolves this with the **Atlas** multi-map manager: whenever tracking is lost and cannot relocalize immediately, the system spawns a fresh, independent sub-map rather than overwriting prior geometry. As soon as DBoW2 recognizes a previously mapped location inside another sub-map, the loop-closing thread aligns the two maps via a Sim(3) (monocular) or SE(3) (stereo/VI) weld and fuses them into a single consistent map—enabling both seamless recovery from tracking dropouts and multi-session mapping across separate runs.
+Earlier VO/SLAM pipelines often discarded the active map or froze whenever severe motion blur, occlusion, or rapid rotation broke visual tracking. ORB-SLAM3 resolves this with the **Atlas** multi-map manager: whenever tracking is lost and cannot relocalize immediately, the system spawns a fresh, independent sub-map rather than overwriting prior geometry. When DBoW2 later recognizes a previously mapped location inside another sub-map, the loop-closing thread aligns the two maps via a Sim(3) (monocular) or SE(3) (stereo/VI) weld and fuses them into one consistent map. This mechanism supports both recovery from tracking dropouts and multi-session mapping across separate runs.
 
-**Scope of the ORB-SLAM3 evaluation**: The paper benchmarks its stereo-inertial configuration on EuRoC MAV and TUM-VI, reporting trajectory accuracy under each dataset's protocol. Any quantitative comparison should specify the error metric (ATE or RPE), the exact sequence set and aggregation rule, and how initialization delays or tracking failures are scored; when deploying on a new camera–IMU rig, remeasure ATE/RPE, failure rate, runtime, and memory directly on target sequences.
+**Scope of the ORB-SLAM3 evaluation**: The paper benchmarks its stereo-inertial configuration on EuRoC MAV and TUM-VI, reporting trajectory accuracy under each dataset's protocol. Any quantitative comparison should specify the error metric (ATE or RPE), the exact sequence set and aggregation rule, and how initialization delays or tracking failures are scored. When deploying on a new camera–IMU rig, remeasure ATE/RPE, failure rate, runtime, and memory directly on target sequences.
 
-The following pseudocode summarizes how the tracking thread ties feature extraction, pose prediction, projection matching, motion-only BA, and keyframe insertion together on every incoming frame:
+Returning to the per-frame execution loop introduced earlier, the following pseudocode shows how the tracking thread ties feature extraction, pose prediction, projection matching, motion-only BA, and keyframe insertion together on every incoming frame:
 
 ```python
 # ORB-SLAM3 Tracking Thread pseudocode
@@ -200,7 +201,7 @@ def track(frame, map, last_keyframe):
 
 ## 6.2 Direct Visual Odometry
 
-Instead of distilling an image down to discrete corners and matching descriptors, direct methods treat pixel intensities themselves as the geometric observations. The underlying physical assumption is brightness constancy: the same 3D surface point $\mathbf{P}$ should project to roughly the same intensity in consecutive frames, allowing motion and depth to be recovered directly by warping pixels and driving intensity differences to zero.
+Instead of distilling an image down to discrete corners and matching descriptors, direct methods treat pixel intensities themselves as the geometric observations. The underlying physical assumption is brightness constancy: the same 3D surface point $\mathbf{P}$ should project to roughly the same intensity in consecutive frames. Motion and depth can then be recovered directly by warping pixels and driving intensity differences to zero.
 
 ### 6.2.1 Photometric Error
 
@@ -216,11 +217,12 @@ Minimizing this photometric residual shifts data association from discrete descr
 |---|---|---|
 | Observation | Feature coordinates (2D) | Pixel intensity (1D or patch) |
 | Data association | Explicit (matching required) | Implicit (computed via warping) |
-| Gradient | Geometric | Image gradient |
-| Texture requirement | Corners/edges needed | Only gradient needed |
-| Illumination change | Invariant (geometric) | Sensitive (correction needed) |
+| Texture requirement | Keypoints such as corners needed | Also uses edges and weak-gradient regions |
+| Illumination change | Mostly absorbed by detector and descriptor | Sensitive (requires photometric calibration) |
 
-By avoiding explicit feature extraction and matching, direct methods can exploit every pixel with a measurable intensity gradient—allowing them to keep tracking along gentle shading variations on a blank wall or along smooth curves where corner detectors fire sparsely.
+The comparison criteria in this table follow the direct/indirect distinction in Section 1 and the calibration discussion in Section 2.1 of the [DSO paper (arXiv:1607.02565)](https://arxiv.org/abs/1607.02565). The illumination-change row reflects Section 2.1's observation that standard feature extractors and descriptors are invariant or largely robust to photometric variations.
+
+By avoiding explicit feature extraction and matching, direct methods can exploit every pixel with a measurable intensity gradient, keeping tracking active along gentle shading variations on a blank wall or along smooth curves where corner detectors fire sparsely.
 
 That flexibility comes with two structural vulnerabilities:
 
@@ -229,9 +231,13 @@ That flexibility comes with two structural vulnerabilities:
 
 ### 6.2.2 DSO (Direct Sparse Odometry) Architecture Deep Dive
 
-[DSO (Engel et al., 2018)](https://doi.org/10.1109/TPAMI.2017.2658577) broke an unwritten convention in early direct SLAM. Before DSO, the field largely conflated residual type with representation density—assuming that direct methods had to be dense (DTAM, Newcombe et al., ICCV 2011) or semi-dense ([LSD-SLAM, Engel et al., 2014](https://doi.org/10.1007/978-3-319-10605-2_54)), while sparse methods had to be feature-based (ORB-SLAM). DSO decoupled those two axes, pairing a direct photometric formulation with a sparse set of well-distributed points.
+[DSO (Engel et al., 2018)](https://doi.org/10.1109/TPAMI.2017.2658577) broke an unwritten convention in early direct SLAM. Before DSO, the field largely conflated residual type with representation density. Direct methods were assumed to be dense (DTAM, Newcombe et al., ICCV 2011) or semi-dense ([LSD-SLAM, Engel et al., 2014](https://doi.org/10.1007/978-3-319-10605-2_54)), whereas sparse methods were assumed to be feature-based (ORB-SLAM). DSO decoupled those two axes, pairing a direct photometric formulation with a sparse set of well-distributed points.
 
-Three design pillars define DSO: it is **direct** (optimizing raw intensities with no corner descriptors), **sparse** (sampling points uniformly across image regions with gradient rather than processing entire dense depth maps), and **jointly optimized** (solving simultaneously for camera poses, point inverse depths, camera intrinsics, and per-frame affine brightness parameters).
+**DSO Design Principles**
+
+1. **Direct**: It minimizes pixel-intensity residuals directly without extracting keypoints or descriptors.
+2. **Sparse**: To maintain efficiency while retaining low-texture regions, it samples pixels with significant intensity gradients uniformly across the image.
+3. **Joint Optimization**: It optimizes camera poses and point inverse depths alongside camera intrinsics and per-frame affine brightness parameters within a single window.
 
 **Full Photometric Calibration**
 
@@ -255,19 +261,19 @@ Here $a_i, b_i, a_j, b_j$ are per-frame affine brightness parameters optimized j
 
 **Point Selection Strategy**
 
-Rather than letting high-contrast clutter monopolize the point budget, DSO partitions each image into a regular grid and picks the pixel with the highest gradient magnitude inside each cell—adapting local thresholds downward when needed to retain roughly 2,000 evenly distributed points even in low-texture scenes.
+Rather than letting high-contrast clutter monopolize the point budget, DSO partitions each image into a regular grid and picks the pixel with the highest gradient magnitude inside each cell. When needed, it lowers local gradient thresholds so roughly 2,000 points remain evenly distributed even in low-texture scenes.
 
 **Sliding Window Optimization**
 
-DSO maintains a sliding window of the most recent 5–7 keyframes and jointly optimizes all active poses, inverse depths, camera intrinsics $\mathbf{c}$, and affine brightness terms:
+DSO maintains a sliding window of up to $N_f = 7$ active keyframes along with their point inverse depths, refining them jointly via Gauss-Newton optimization:
 
 $$\boldsymbol{\theta} = \{\mathbf{T}_1, \ldots, \mathbf{T}_n, d_1^{-1}, \ldots, d_m^{-1}, \mathbf{c}, a_1, b_1, \ldots, a_n, b_n\}$$
 
-As keyframes and points exit the window, DSO marginalizes them via the Schur complement into a dense quadratic prior—applying the same marginalization mechanism covered in §4.7 (→ §4.7), specialized here to purely photometric factors.
+As keyframes and points exit the window to keep it capped at 7 keyframes, DSO marginalizes them via the Schur complement into a dense quadratic prior, applying the same mechanism covered in §4.7 to purely photometric factors.
 
 **Limitations and Extensions of DSO**
 
-By design, vanilla DSO operates purely as odometry without loop closure. That omission reflects a deliberate scope choice rather than a limitation of direct residuals: LDSO adds loop closing via DBoW alongside direct alignment, while VI-DSO couples DSO tightly with an IMU. Note that Basalt (→ §6.3.5) is an independent system built on a patch-based direct frontend and Non-linear Factor Recovery rather than a DSO derivative.
+By design, vanilla DSO operates purely as odometry without loop closure. To add global drift correction, LDSO integrates DBoW loop closing with direct alignment, while VI-DSO couples DSO tightly with an IMU to handle rapid rotations and recover scale. Separately, Basalt (→ §6.3.5) belongs to a distinct lineage, pairing a patch-based KLT tracking frontend with Non-linear Factor Recovery in an efficient sliding-window VIO.
 
 The pseudocode below outlines DSO's per-frame loop from photometric correction and coarse-to-fine alignment through point sampling and windowed Gauss-Newton updates:
 
@@ -310,9 +316,15 @@ def dso_track(frame, window, camera):
 
 ### 6.2.3 Semi-Direct: SVO
 
-[SVO (Semi-direct Visual Odometry, Forster et al., 2017)](https://doi.org/10.1109/TRO.2016.2623335) bridges feature-based and direct paradigms: it tracks motion directly on pixel intensities, then hands refined coordinates to a feature-based bundle adjustment backend.
+[SVO (Semi-direct Visual Odometry, Forster et al., 2017)](https://doi.org/10.1109/TRO.2016.2623335) combines feature-based and direct paradigms: it tracks motion directly on pixel intensities, then hands refined coordinates to a feature-based bundle adjustment backend.
 
-Every frame passes through three tightly staged steps. First, **Sparse Model-based Image Alignment** projects known 3D map points into the current image and recovers an initial pose by minimizing photometric error only over small patches around those projections—capturing DSO's gradient-based alignment without scanning the whole image. Second, **Feature Alignment** relaxes each projected point independently against its local patch to subpixel accuracy, compensating for slight drift in the initial pose or 3D coordinates. Third, **Structure & Motion Refinement** treats those photometrically aligned subpixel coordinates as "virtual feature points" and runs reprojection-error bundle adjustment to jointly optimize poses and 3D structure.
+**SVO Processing Steps**
+
+Every frame passes through three stages:
+
+1. **Sparse Model-based Image Alignment**: Projects known 3D map points into the current image and recovers an initial pose by minimizing photometric error only over small patches around those projections, avoiding a full-image scan.
+2. **Feature Alignment**: Relaxes each projected point independently against its local patch to subpixel accuracy, compensating for slight drift in the initial pose or 3D coordinates.
+3. **Structure & Motion Refinement**: Treats those photometrically aligned subpixel coordinates as "virtual feature points" and runs reprojection-error bundle adjustment to jointly optimize poses and 3D structure.
 
 In the authors' hardware and resolution setup, SVO reaches frame rates of several hundred hertz; actual throughput depends on image resolution, map size, CPU architecture, and implementation, so it should always be profiled on the target platform. The baseline SVO pipeline omits loop closure, and pure camera rotation provides zero translation baseline for standard depth-filter updates unless handled explicitly.
 
@@ -320,7 +332,7 @@ In the authors' hardware and resolution setup, SVO reaches frame rates of severa
 
 ## 6.3 Tightly-Coupled Visual-Inertial Odometry
 
-Pure visual odometry leaves two fundamental gaps: a single camera cannot observe metric scale, and visual tracking stalls whenever rapid motion blurs frames or texture vanishes. An IMU complements the camera on both fronts—accelerometers and gravity anchor metric scale along with roll and pitch, while high-rate inertial propagation bridges brief visual outages. Tightly-coupled VIO folds raw visual observations and inertial measurements directly into one shared estimator so each sensor continuously calibrates and constrains the other.
+Pure visual odometry leaves two fundamental gaps: a single camera cannot observe metric scale, and visual tracking stalls whenever rapid motion blurs frames or texture vanishes. An IMU complements the camera on both fronts: accelerometers and gravity anchor metric scale along with roll and pitch, while high-rate inertial propagation carries pose estimation through brief visual outages. Tightly-coupled VIO folds raw visual observations and inertial measurements directly into one shared estimator so each sensor continuously calibrates and constrains the other.
 
 ### 6.3.1 VINS-Mono Architecture in Detail
 
@@ -328,13 +340,17 @@ Pure visual odometry leaves two fundamental gaps: a single camera cannot observe
 
 **System Architecture**
 
-The pipeline separates into three stages: a **Frontend** for KLT optical-flow tracking and IMU preintegration, a **Backend** running tightly-coupled nonlinear sliding-window optimization, and a **Loop Closure** module performing DBoW2 place recognition and relocalization.
+The pipeline separates into three distinct modules:
+
+1. **Frontend (Measurement Preprocessing)**: Tracks features with KLT optical flow while compressing inter-frame IMU measurements via preintegration.
+2. **Backend (Estimator)**: Solves a tightly-coupled nonlinear sliding-window optimization over visual residuals, IMU preintegration residuals, and the marginalization prior.
+3. **Loop Closure (Relocalization)**: Detects revisited locations with a DBoW2 vocabulary tree and realigns the global trajectory.
 
 **Robust Initialization**
 
 Monocular VIO faces a chicken-and-egg startup problem: a single camera gives poses only up to an unknown scale factor, yet inertial integration needs metric scale, initial velocity, gravity direction, and unknown IMU biases before it can constrain poses. VINS-Mono breaks this circularity with a two-step loosely-coupled initialization.
 
-First, **Vision-only SfM** processes a short window of initial frames using images alone—estimating the Essential Matrix with the 5-point algorithm and triangulating 3D points to recover up-to-scale camera poses.
+First, **Vision-only SfM** processes a short window of initial frames using images alone, estimating the Essential Matrix with the 5-point algorithm and triangulating 3D points to recover up-to-scale camera poses.
 
 Second, **Visual-Inertial Alignment** brings that up-to-scale SfM trajectory into agreement with IMU preintegration in two sub-steps:
 
@@ -342,7 +358,7 @@ Second, **Visual-Inertial Alignment** brings that up-to-scale SfM trajectory int
 
 $$\min_{\mathbf{b}_g} \sum_k \left\| \text{Log}\left(\Delta\hat{\mathbf{R}}_{k,k+1}(\mathbf{b}_g)^T \cdot \mathbf{R}_{c_k}^{c_{k+1}} \right) \right\|^2$$
 
-Applying the first-order preintegration Jacobian (→ §4.6) turns this rotation-alignment problem into a linear solve for $\mathbf{b}_g$.
+Applying the first-order preintegration Jacobian (→ §4.6.2) turns this rotation-alignment problem into a linear solve for $\mathbf{b}_g$.
 
 (b) *Gravity, velocity, and scale estimation*: With $\mathbf{b}_g$ calibrated, preintegrated velocities and positions align linearly against the SfM translations. Across each keyframe pair $(k, k+1)$,
 
@@ -352,7 +368,7 @@ which forms a linear system in the unknown scale $s$, gravity vector $\mathbf{g}
 
 **Tightly-Coupled Nonlinear Optimization**
 
-Inside its sliding window, the VINS-Mono backend jointly minimizes three weighted residual blocks—a marginalization prior, IMU preintegration factors, and visual reprojection factors:
+Inside its sliding window, the VINS-Mono backend jointly minimizes three weighted residual blocks: a marginalization prior, IMU preintegration factors, and visual reprojection factors:
 
 $$\min_{\mathcal{X}} \left\{ \left\|\mathbf{r}_p - \mathbf{H}_p \mathcal{X}\right\|^2 + \sum_{k \in \mathcal{B}} \left\|\mathbf{r}_{\mathcal{B}}(\hat{\mathbf{z}}_{b_k b_{k+1}}, \mathcal{X})\right\|^2_{\mathbf{P}_{b_k b_{k+1}}^{-1}} + \sum_{(l,j) \in \mathcal{C}} \left\|\mathbf{r}_{\mathcal{C}}(\hat{\mathbf{z}}_{l}^{c_j}, \mathcal{X})\right\|^2_{(\mathbf{P}_{l}^{c_j})^{-1}} \right\}$$
 
@@ -368,14 +384,14 @@ where $\begin{bmatrix} u_l^{c_j} & v_l^{c_j} & z_l^{c_j} \end{bmatrix}^T = \math
 
 **Sliding Window Management and Marginalization**
 
-VINS-Mono's reference configuration bounds computation by keeping roughly ten frame states in a fixed-length window and selecting between two marginalization rules depending on whether the newest frame brings enough parallax to become a keyframe:
+To keep computation bounded, VINS-Mono limits the sliding window to roughly ten frames (in the paper and reference implementation). Whenever a new frame fills the window, the estimator chooses between two marginalization rules depending on whether the second-newest frame is a keyframe:
 
-1. **When the newest frame is a keyframe**, the oldest keyframe leaves the window, and all visual and inertial factors tied to it are folded into the prior via the Schur complement.
-2. **When the newest frame is not a keyframe**, the second-newest frame is dropped instead. In this branch, its visual measurements are simply discarded rather than converted into a prior, while its IMU measurements stay fused into the preintegrated factor spanning the remaining adjacent keyframes—preserving inertial continuity without filling the window with redundant low-parallax views (see §4.7 for the Schur complement mechanics).
+1. **When the second-newest frame is a keyframe**: Because it provides sufficient parallax, it stays in the window and the oldest frame leaves instead. Rather than discarding the visual and inertial factors tied to that oldest frame, VINS-Mono folds them into the prior via the Schur complement (§4.7.2).
+2. **When the second-newest frame is not a keyframe**: Because it adds little new visual information, that second-newest frame is dropped directly from the window. Only its visual measurements are discarded; the adjacent IMU preintegration intervals are merged up to the next frame so inertial continuity remains intact.
 
 **4-DoF Pose Graph Optimization**
 
-When loop closure fires, VINS-Mono runs a 4-DoF pose-graph optimization over yaw and 3D translation rather than all 6 DoF. Because gravity aligns roll and pitch continuously whenever the IMU has sufficient excitation and well-modeled biases, only global yaw and 3D position retain unobservable gauge freedom; fixing local roll and pitch lets global loop closure close drift cleanly without warping gravity alignment.
+When loop closure fires, VINS-Mono runs a 4-DoF pose-graph optimization over yaw and 3D translation rather than all 6 DoF. Whenever the IMU sees sufficient excitation and well-modeled biases, gravity keeps roll and pitch observable, leaving gauge freedom only in global yaw and 3D position. Fixing local roll and pitch therefore lets loop closure remove drift without warping gravity alignment.
 
 The following Python-style sketch illustrates how `VINSEstimator` assembles the three residual terms and switches between the two marginalization branches:
 
@@ -432,17 +448,24 @@ class VINSEstimator:
 
 ### 6.3.2 OKVIS
 
-Predating VINS-Mono, [OKVIS (Open Keyframe-based Visual-Inertial SLAM, Leutenegger et al., 2015)](https://doi.org/10.1177/0278364914554813) pioneered keyframe-based sliding-window visual-inertial optimization inside Ceres Solver. Rather than ORB or optical flow, OKVIS pairs Harris corners with binary BRISK descriptors and marginalizes old keyframes out of a bounded window much like VINS-Mono. The key difference lies in its inertial term: instead of preintegration, the original OKVIS repropagated IMU kinematics directly between frames to build a 15-dimensional residual spanning orientation, velocity, position, and biases ("speed and bias" denotes the state block $[\mathbf{v}, \mathbf{b}_g, \mathbf{b}_a]$, not a separate error term; OKVIS2 later adopted preintegration). Because OKVIS targets stereo rigs by default, its initialization is straightforward compared with VINS-Mono, whereas VINS-Mono excels at bootstrapping monocular-inertial motion from scratch.
+[OKVIS (Open Keyframe-based Visual-Inertial SLAM, Leutenegger et al., 2015)](https://doi.org/10.1177/0278364914554813) pioneered keyframe-based sliding-window visual-inertial optimization before VINS-Mono popularized monocular VIO. Targeting stereo rigs by default, OKVIS follows four design choices:
+
+1. **Harris corner + BRISK descriptor**: Pairs Harris corners with binary BRISK descriptors instead of ORB or KLT optical flow.
+2. **Keyframe-based marginalization**: Marginalizes old keyframe states out of a bounded sliding window to keep compute constant, much like VINS-Mono.
+3. **IMU error term**: Repropagates IMU kinematics directly between frames at each optimization iteration, forming a 15-dimensional residual over orientation, velocity, position, and biases. In the literature, "speed and bias" refers to the state block $[\mathbf{v}, \mathbf{b}_g, \mathbf{b}_a]$ rather than a separate error term. Its successor, OKVIS2, later switched to preintegration for higher efficiency.
+4. **Ceres Solver backend**: Runs the entire nonlinear optimization inside Google Ceres Solver.
+
+Because OKVIS targets stereo rigs by default, initialization is straightforward compared with VINS-Mono, which focuses on bootstrapping monocular-inertial motion from scratch.
 
 ### 6.3.3 MSCKF: Multi-State Constraint Kalman Filter
 
-While VINS-Mono and ORB-SLAM3 rely on nonlinear graph optimization, [MSCKF (Mourikis & Roumeliotis, 2007)](https://doi.org/10.1109/ROBOT.2007.364024) remains the canonical filter-based VIO algorithm—and is still widely deployed where bounded, predictable filter updates are prized.
+While VINS-Mono and ORB-SLAM3 rely on nonlinear graph optimization, [MSCKF (Mourikis & Roumeliotis, 2007)](https://doi.org/10.1109/ROBOT.2007.364024) remains the canonical filter-based VIO algorithm, and it is still widely deployed where bounded, predictable filter updates are prized.
 
 **MSCKF Excludes Landmarks from the State**
 
 Standard EKF-SLAM places every tracked 3D landmark directly inside the filter state vector. With $L$ landmarks, the state grows to dimension $3L + 15$ and the dense covariance matrix to $(3L+15)^2$, imposing $O(L^2)$ memory and $O(L^2)$ covariance-update work per step. Even though the innovation matrix stays small (matching measurement dimension rather than full state dimension) so updates do not require factoring the full covariance, quadratic growth in $L$ quickly overwhelms real-time budgets in feature-rich scenes.
 
-MSCKF sidesteps that bottleneck with an algebraic insight: **exclude all 3D landmarks from the filter state while retaining the geometric constraints they induce across camera poses**.
+MSCKF sidesteps that bottleneck with an algebraic insight: exclude all 3D landmarks from the filter state while retaining the geometric constraints they induce across camera poses.
 
 **State Vector Structure**
 
@@ -476,7 +499,7 @@ Because $\mathbf{Q}_2^T \mathbf{H}_f = \mathbf{0}$ by construction, left-multipl
 
 $$\mathbf{r}_o = \mathbf{Q}_2^T \mathbf{r} = \mathbf{Q}_2^T \mathbf{H}_X \tilde{\mathbf{x}} + \mathbf{Q}_2^T \mathbf{n} = \mathbf{H}_o \tilde{\mathbf{x}} + \mathbf{n}_o$$
 
-Geometrically, projecting onto $\mathbf{Q}_2^T$ removes the 3 degrees of freedom of the 3D point and leaves the $2M - 3$ independent epipolar/multi-view constraints linking all $M$ observing camera poses—the "multi-state constraint" that gives MSCKF its name.
+Geometrically, projecting onto $\mathbf{Q}_2^T$ removes the 3 degrees of freedom of the 3D point and leaves the $2M - 3$ independent epipolar/multi-view constraints linking all $M$ observing camera poses, which gives MSCKF its name ("multi-state constraint").
 
 **Computational Complexity**: Because the filter state has dimension $15 + 6N$ (with $N \ll L$ cloned camera poses), covariance updates avoid the $O(L)$ state growth and $O(L^2)$ update cost that saddle EKF-SLAM as the landmark count $L$ scales up.
 
@@ -490,14 +513,14 @@ In operation, MSCKF cycles through four steps:
 
 2. **State augmentation**: Whenever an image arrives, the current IMU pose is transformed to the camera frame and cloned into the state vector, expanding $\mathbf{P}$ accordingly.
 
-3. **MSCKF update**: Once a tracked feature leaves the field of view (or reaches the window limit), its 3D position $\hat{\mathbf{p}}_f$ is triangulated, projected into the null space to form $(\mathbf{r}_o, \mathbf{H}_o)$, and assimilated via a standard EKF update:
+3. **MSCKF update**: Once a tracked feature leaves the field of view or reaches the window limit, its 3D position $\hat{\mathbf{p}}_f$ is triangulated. Projecting the residuals into the null space yields $(\mathbf{r}_o, \mathbf{H}_o)$ for a standard EKF update:
    $$\mathbf{K} = \mathbf{P} \mathbf{H}_o^T (\mathbf{H}_o \mathbf{P} \mathbf{H}_o^T + \sigma^2 \mathbf{I})^{-1}$$
    $$\hat{\mathbf{x}} \leftarrow \hat{\mathbf{x}} + \mathbf{K} \mathbf{r}_o$$
    $$\mathbf{P} \leftarrow (\mathbf{I} - \mathbf{K}\mathbf{H}_o)\mathbf{P}$$
 
 4. **State pruning**: Old camera clones are dropped from the sliding window (marginalized implicitly by removing their rows and columns from the mean and covariance).
 
-The C++ pseudocode below traces step 3—from triangulation and Jacobian assembly through Householder QR null-space projection to the final on-manifold EKF correction:
+The C++ pseudocode below traces step 3, from triangulation and Jacobian assembly through Householder QR null-space projection to the final on-manifold EKF correction:
 
 ```cpp
 // MSCKF core update pseudocode (C++)
@@ -556,17 +579,28 @@ void MSCKF::msckf_update(const Feature& feature) {
 
 ### 6.3.4 OpenVINS
 
-[OpenVINS (Geneva et al., 2020)](https://doi.org/10.1109/ICRA40945.2020.9196524) provides a modular open-source research platform built around an on-manifold sliding-window MSCKF (representing rotations directly on SO(3)) and a built-in trajectory simulator with configurable environments and IMU noise models for controlled benchmarking against ground truth.
+[OpenVINS (Geneva et al., 2020)](https://doi.org/10.1109/ICRA40945.2020.9196524) implements the MSCKF idea in a modern open-source codebase and serves as a standard research platform in both academia and industry. Its modular design makes it straightforward to swap feature trackers, sensor configurations, and consistency schemes for controlled quantitative comparisons.
 
-Beyond the vanilla MSCKF formulation, OpenVINS introduces three practical capabilities:
+**OpenVINS Components**
 
-1. **Online calibration**: When enabled, camera intrinsics, camera–IMU extrinsics, and time offset can be co-estimated in the state vector—though these parameters stay stable only under sufficiently exciting motion and rich scene geometry, so hardware-synchronized, well-calibrated rigs often keep them fixed.
-2. **Hybrid SLAM landmarks**: Long-lived features that outlast the sliding pose window can optionally be promoted into the state as anchored inverse-depth SLAM features, boosting accuracy when revisiting static landmarks.
-3. **First-Estimates Jacobian (FEJ)**: By evaluating selected Jacobians at initial state estimates rather than freshly updated states, FEJ prevents unobservable gauge directions (such as global yaw) from falsely gaining spurious information—an important consistency safeguard, though not a cure-all for unmodeled dynamics, mistuned noise covariances, or large linearization errors.
+1. **On-Manifold Sliding-Window EKF**: Formulates the MSCKF as an error-state Kalman filter directly on the SO(3) manifold, avoiding rotation parameterization singularities and reducing linearization distortion.
+2. **Online calibration**: When enabled, camera intrinsics, camera–IMU extrinsics, and sensor time offsets can be co-estimated in the state vector. Because these parameters require sufficiently exciting 6-axis motion and rich scene geometry to converge, hardware-synchronized, well-calibrated rigs often keep them fixed.
+3. **Hybrid SLAM landmarks**: Pure MSCKF drops all features from the state, losing long-term constraints when features persist beyond the window. OpenVINS optionally promotes long-lived features into the state as SLAM landmarks, supporting representations such as anchored inverse depth for distant points.
+4. **First-Estimates Jacobian (FEJ)**: In a standard EKF, shifting linearization points across steps leaks spurious information into unobservable global yaw and position directions, making covariances overconfident. OpenVINS mitigates this inconsistency by fixing Jacobians at initial state estimates via FEJ. While FEJ is an important consistency safeguard, it is not a cure-all for unmodeled dynamics, mistuned noise covariances, or large linearization errors.
+5. **Simulator**: Includes a built-in simulator that varies trajectories, 3D environments, and IMU noise models for direct evaluation against ground truth.
 
 ### 6.3.5 Basalt
 
-[Basalt (Usenko et al., 2020)](https://doi.org/10.1109/LRA.2019.2961227) shares VINS-Mono's tightly-coupled sliding-window optimization philosophy while rethinking both the visual frontend and marginalization. On the frontend, it replaces point-wise KLT with inverse-compositional patch-wise KLT tracking under an SE(2) warp—improving subpixel tracking stability across stereo and multi-camera rigs. On the backend, it replaces standard Schur-complement marginalization with **Non-linear Factor Recovery (NFR)**: whereas a standard marginalization prior locks in a fixed linearization point (distorting information if later updates move the state far away), NFR distills the marginalized sub-graph into compact nonlinear factors that can still be relinearized cleanly. Combined with sparse factor-graph engineering, Basalt runs efficiently on stereo+IMU hardware—though any speed comparison against mono+IMU pipelines like VINS-Mono only holds when sensor count, image resolution, and compute hardware are matched.
+Optimization-based VIO systems such as VINS-Mono and OKVIS share a subtle limitation: when old frames exit the sliding window, the Schur-complement marginalization prior remains locked to the linearization point at the time of marginalization. If a later loop closure shifts the global trajectory substantially, that frozen prior rests on an outdated linear approximation.
+
+[Basalt (Usenko et al., 2020)](https://doi.org/10.1109/LRA.2019.2961227) addresses this issue in a stereo tightly-coupled VIO pipeline built around four components:
+
+**Basalt Components**
+
+1. **Visual-only Frontend**: Like VINS-Mono, Basalt tracks features via optical flow, but it uses inverse-compositional patch-wise KLT tracking under an SE(2) warp rather than single-point tracking, improving subpixel accuracy and rotation robustness.
+2. **Non-linear Factor Recovery (NFR)**: Rather than keeping the local VIO's accumulated marginalization information matrix fixed, Basalt recovers a compact set of nonlinear factors (relative poses between keyframes and roll–pitch inclination constraints) that closely approximate that information distribution. Because the recovered factors remain nonlinear, they can be relinearized during subsequent global bundle adjustment, preserving roll and pitch observability in the global map even after loop closure ([Usenko et al., 2020](https://arxiv.org/abs/1904.06504)).
+3. **Efficient Implementation**: Exploiting the sparse block structure of the factor graph yields high runtime efficiency. Any speed comparison across systems, however, must match sensor configuration (Basalt is stereo+IMU rather than mono+IMU), image resolution, and hardware.
+4. **Stereo and Multi-Camera Support**: Images from stereo and multi-camera rigs are integrated into a single joint optimization framework.
 
 ---
 
@@ -578,11 +612,11 @@ Beyond choosing a frontend or sensor suite, three architectural decisions dictat
 
 Whether to formulate the backend as a recursive filter or a sliding-window optimizer remains one of VIO's longest-running trade-offs.
 
-**Filter-based backends (MSCKF, OpenVINS)** update a compact state vector—current IMU pose, velocity, biases, and a short queue of cloned camera poses—sequentially as measurements arrive. When older camera poses are pruned, their information remains folded into the maintained Gaussian mean and covariance. Because updates require $O(N^2)$ work in the small state dimension $N$, filter-based VIO delivers deterministic, low-latency per-frame runtimes and clean implementation. The price is single-shot linearization: once a measurement updates the state, its linearization point is locked in, leaving the filter vulnerable to accumulated linearization error and observability-consistency drift.
+**Filter-based backends (MSCKF, OpenVINS)** update a compact state vector (current IMU pose, velocity, biases, and a short queue of cloned camera poses) sequentially as measurements arrive. When older camera poses are pruned, their information remains folded into the maintained Gaussian mean and covariance. Because updates require $O(N^2)$ work in the small state dimension $N$, filter-based VIO delivers deterministic, low-latency per-frame runtimes and clean implementation. The price is single-shot linearization: once a measurement updates the state, its linearization point is locked in, leaving the filter vulnerable to accumulated linearization error and observability-consistency drift.
 
-**Optimization-based backends (VINS-Mono, ORB-SLAM3, Basalt)** retain a sliding window of recent keyframes and solve a joint nonlinear least-squares problem across all active visual and inertial factors. Although naive dense Gauss-Newton scales as $O(N^3)$ per iteration in window size $N$, exploiting factor sparsity via the Schur complement keeps solver runtimes tractable while allowing iterative relinearization across the active window and straightforward insertion of diverse residual types. The trade-off is higher peak compute and sensitivity to window management.
+**Optimization-based backends (VINS-Mono, ORB-SLAM3, Basalt)** retain a sliding window of recent keyframes and solve a joint nonlinear least-squares problem across all active visual and inertial factors. Naive dense Gauss-Newton scales as $O(N^3)$ per iteration in window size $N$, yet exploiting factor sparsity via the Schur complement keeps solver runtimes tractable. This design supports iterative relinearization across the active window and straightforward insertion of diverse residual types, at the cost of higher peak compute and sensitivity to window management.
 
-Under matched conditions, optimization-based estimators generally edge out filters in raw accuracy because they can relinearize past states. Yet once First-Estimates Jacobians and careful observability constraints are enforced, modern MSCKF systems close much of that gap—keeping filters a compelling choice on tightly constrained compute such as ultra-low-power microcontrollers.
+Which paradigm performs better depends on controlled experiments under matched datasets, sensor configurations, and compute budgets (→ §4.4.4). Because First-Estimates Jacobians and explicit observability constraints mitigate much of the consistency gap, the constant per-frame cost of a filter remains advantageous on tightly constrained platforms.
 
 ### 6.4.2 Keyframe Selection Strategies
 
@@ -593,9 +627,9 @@ In practice, VIO systems trigger new keyframes using four main criteria:
 1. **Time-based**: insert a keyframe once a minimum interval has elapsed since the previous one, bounding inertial integration gaps.
 2. **Parallax-based**: insert a keyframe when the average feature parallax relative to the last keyframe crosses a threshold (used by VINS-Mono), guaranteeing geometric baseline for triangulation.
 3. **Tracking quality-based**: insert a keyframe whenever the count or fraction of tracked map features falls below a threshold (used by ORB-SLAM3), refreshing the local map before tracking degrades.
-4. **Information gain-based**: select frames by estimating how much Fisher information a candidate keyframe adds—theoretically the cleanest rule, though rarely worth its extra compute at frame rate.
+4. **Information gain-based**: select keyframes by estimating how much a candidate frame reduces state uncertainty (information gain). While theoretically principled, computing the information matrix imposes heavy frame-rate overhead.
 
-Because every new keyframe eventually forces an older state out of the window, keyframe policy is tightly coupled to marginalization—as seen in VINS-Mono's two-branch scheme (→ §6.3.1), which drops redundant non-keyframes immediately while summarizing true keyframes into the prior.
+Because every new keyframe eventually forces an older state out of the window, keyframe policy is tightly coupled to marginalization. VINS-Mono's two-branch scheme (→ §6.3.1) illustrates this link: it drops redundant non-keyframes immediately while summarizing true keyframes into the prior.
 
 ### 6.4.3 Feature Parameterization
 
@@ -603,7 +637,7 @@ How 3D landmarks are parameterized strongly shapes numerical conditioning, espec
 
 **XYZ (Euclidean 3D coordinates)**
 
-Representing a point directly as $\mathbf{P} = [X, Y, Z]^T \in \mathbb{R}^3$ is straightforward, but it becomes ill-conditioned for distant scenery: when a landmark is far from the camera, tiny angular jitter in ray direction produces huge swings in $Z$, skewing linearization and covariance.
+Representing a point directly as $\mathbf{P} = [X, Y, Z]^T \in \mathbb{R}^3$ is straightforward, but it becomes ill-conditioned for distant scenery. When a landmark is far from the camera, tiny angular jitter in ray direction produces huge swings in $Z$, skewing linearization and covariance.
 
 **Inverse Depth**
 
@@ -613,7 +647,7 @@ $$\boldsymbol{\lambda} = [\theta, \phi, \rho]^T$$
 
 where $\theta$ and $\phi$ give azimuth and elevation in the host frame and $\rho = 1/d$ is inverse depth. Two geometric properties make this representation standard in VINS-Mono and OpenVINS:
 
-1. **Bounded behavior at long range**: as $d \to \infty$, $\rho \to 0$ smoothly without numerical divergence, whereas Euclidean $Z \to \infty$ destabilizes the coordinates—letting distant sky-line or mountain features contribute clean bearing constraints.
+1. **Bounded behavior at long range**: as $d \to \infty$, $\rho \to 0$ smoothly without numerical divergence, whereas Euclidean $Z \to \infty$ destabilizes the coordinates, letting distant sky-line or mountain features contribute clean bearing constraints.
 2. **Better Gaussianity under monocular uncertainty**: during early initialization when depth is poorly constrained, uncertainty in $1/d$ is far closer to Gaussian than uncertainty in $d$, improving linearized filter and Gauss-Newton updates.
 
 **Anchored Inverse Depth**
@@ -628,19 +662,19 @@ Because the point's coordinates remain fixed relative to its anchor frame, updat
 
 ## 6.5 Learning-Based VO/VIO
 
-Classical VO and VIO pipelines rely on handcrafted stages—corner detection, descriptor matching, RANSAC, and bundle adjustment. Learning-based methods seek to replace individual stages, or the entire pipeline, with neural networks trained directly on motion and image streams.
+Classical VO and VIO pipelines rely on handcrafted stages (corner detection, descriptor matching, RANSAC, and bundle adjustment). Learning-based methods seek to replace individual stages, or the entire pipeline, with neural networks trained directly on motion and image streams.
 
 ### 6.5.1 Supervised: the DeepVO Family
 
-Early end-to-end systems such as [DeepVO (Wang et al., 2017)](https://doi.org/10.1109/ICRA.2017.7989236) bypassed explicit geometry altogether: a CNN extracted visual features from consecutive frame pairs, and an LSTM modeled temporal dynamics to regress relative 6-DoF poses directly. Although conceptually simple, pure black-box pose regression suffers from three persistent weaknesses: it overfits to the visual appearance and motion statistics of training scenes, ignores hard geometric constraints such as epipolar geometry—leaving accuracy behind classical estimators—and accumulates severe scale drift.
+Early end-to-end systems such as [DeepVO (Wang et al., 2017)](https://doi.org/10.1109/ICRA.2017.7989236) bypassed explicit geometry altogether: a CNN extracted visual features from consecutive frame pairs, and an LSTM modeled temporal dynamics to regress relative 6-DoF poses directly. Although conceptually simple, pure black-box pose regression suffers from three persistent weaknesses. It overfits to the visual appearance and motion statistics of training scenes, omits hard geometric constraints such as epipolar geometry, and accumulates severe scale drift, leaving its accuracy behind classical estimators.
 
-### 6.5.2 Self-supervised: Limitations and Current Position
+### 6.5.2 Self-supervised: Photometric Limits and Role in Depth Estimation
 
-Self-supervised frameworks such as SfMLearner and Monodepth2 eliminate ground-truth pose labels by jointly predicting monocular depth and ego-motion and training on view-synthesis photometric reconstruction losses. While effective for monocular depth estimation, standalone self-supervised VO still lags classical pipelines in trajectory accuracy, struggles around dynamic objects, textureless surfaces, and occlusions, and leaves long-term scale and pose drift unresolved.
+Self-supervised frameworks such as SfMLearner and Monodepth2 eliminate ground-truth pose labels by jointly predicting monocular depth and ego-motion from view-synthesis photometric reconstruction losses. While effective for monocular depth estimation, standalone self-supervised VO still lags classical pipelines in trajectory accuracy. It struggles around dynamic objects, textureless surfaces, and occlusions, leaving long-term scale and pose drift unresolved.
 
 ### 6.5.3 Hybrid: DROID-SLAM
 
-Rather than discarding projective geometry, [DROID-SLAM (Teed & Deng, 2021)](https://arxiv.org/abs/2108.10869) fuses learned dense correspondence updates directly with a differentiable bundle adjustment solver. Across the benchmarks and protocols reported in the paper—including TartanAir, EuRoC, and TUM-RGBD—this hybrid architecture delivers markedly lower trajectory errors and far fewer catastrophic tracking losses than prior learned and classical baselines.
+Rather than discarding projective geometry, [DROID-SLAM (Teed & Deng, 2021)](https://arxiv.org/abs/2108.10869) fuses learned dense correspondence updates directly with a differentiable bundle adjustment solver. Across the benchmarks and protocols reported in the paper (TartanAir, EuRoC, TUM-RGBD, and ETH-3D), this hybrid architecture delivers markedly lower trajectory errors and far fewer catastrophic tracking losses than prior learned and classical baselines.
 
 **Architecture**
 
@@ -648,7 +682,7 @@ DROID-SLAM iterates between a learned optical-flow update module and a geometric
 
 1. **RAFT-Inspired Iterative Update Operator**
 
-Borrowing from RAFT (Recurrent All-Pairs Field Transforms, Teed & Deng, 2020), each co-visible frame pair $(i, j)$ constructs a 4D all-pairs correlation volume from dense image feature maps. Indexing into this volume with the current projected correspondence field, a 3×3 Convolutional GRU takes correlation features, current flow, and image context and predicts a **flow revision** $\Delta\mathbf{f}_{ij}$ together with per-pixel **confidence weights** $\mathbf{w}_{ij}$:
+Drawing on RAFT (Recurrent All-Pairs Field Transforms, Teed & Deng, 2020), DROID-SLAM builds a 4D all-pairs correlation volume from dense image feature maps for each co-visible frame pair $(i, j)$. Indexing into this volume with the current projected correspondence field, a 3×3 Convolutional GRU takes correlation features, current flow, and image context to predict a **flow revision** $\Delta\mathbf{f}_{ij}$ alongside per-pixel **confidence weights** $\mathbf{w}_{ij}$:
 
 $$(\Delta\mathbf{f}_{ij}, \mathbf{w}_{ij}) = \text{ConvGRU}(\text{corr}_{ij}, \mathbf{f}_{ij}^{\text{curr}}, \text{context}_i)$$
 
@@ -668,24 +702,28 @@ Here $\boldsymbol{\xi}$ is the $SE(3)$ pose increment, $\delta\mathbf{d}$ is the
 
 $$(\mathbf{B} - \mathbf{E}\mathbf{C}^{-1}\mathbf{E}^T)\boldsymbol{\xi} = \mathbf{v} - \mathbf{E}\mathbf{C}^{-1}\mathbf{w}$$
 
-Because $\mathbf{C}$ is strictly diagonal, $\mathbf{C}^{-1}$ is element-wise and cheap, keeping the reduced linear system proportional only to the number of keyframes. Crucially, the entire Gauss-Newton step is **differentiable**: end-to-end backpropagation teaches the ConvGRU to produce correspondences and weights that yield clean geometric poses rather than just low 2D flow error.
+Because $\mathbf{C}$ is strictly diagonal, $\mathbf{C}^{-1}$ is element-wise and cheap, keeping the reduced linear system proportional only to the number of keyframes. Moreover, the entire Gauss-Newton step is differentiable, so end-to-end backpropagation teaches the ConvGRU to produce correspondences and weights that yield clean geometric poses rather than just low 2D flow error.
 
 **Frame Graph and Loop Closure**
 
-DROID-SLAM dynamically maintains a co-visibility graph over keyframes—linking new frames to recent neighbors and inserting long-range edges whenever co-visibility with earlier keyframes re-emerges, so global BA closes loops across the full trajectory.
+DROID-SLAM dynamically maintains a co-visibility graph over keyframes, linking new frames to recent neighbors and inserting long-range edges whenever co-visibility with earlier keyframes re-emerges, so global BA closes loops across the full trajectory.
 
 **Multi-Modality Support**
 
-Even though DROID-SLAM trains purely on monocular video, its geometric DBA layer seamlessly accepts stereo or RGB-D inputs at inference time: stereo pairs enter as two frames linked by a fixed known baseline, while RGB-D depth seeds initial inverse depths and adds direct depth constraints.
+Even though DROID-SLAM trains purely on monocular video, its geometric DBA layer accepts stereo or RGB-D inputs at inference time without retraining:
+
+- **Stereo**: Treats the left and right images as separate frame nodes, fixing the known relative pose between them inside the DBA layer to enforce metric scale.
+- **RGB-D**: Because sensor depth maps contain noise and missing regions, DROID-SLAM keeps pixel inverse depths as optimizable variables instead of fixing them as constants. It adds a squared penalty term between measured and predicted depths to the DBA objective (Eq. 4 in the paper).
 
 **Performance**
 
 Under the comparison tables and evaluation protocols reported in the DROID-SLAM paper:
 
-- TartanAir: the DROID-SLAM paper reports a 62% error reduction against its previous compared method
-- EuRoC monocular: the same paper reports an 82% reduction under its protocol
-- ETH-3D: 30 out of 32 sequences succeed (previous best: 19)
-- After training only on synthetic data (TartanAir), it reports lower error than the compared methods on the selected metrics of four real-world datasets
+- TartanAir: 62% lower error than the prior best method on the monocular track (60% reduction on the stereo track)
+- EuRoC monocular: 82% lower error than methods that completed without tracking failures (43% lower than ORB-SLAM3 across the 10 sequences where ORB-SLAM3 succeeded)
+- ETH-3D: succeeded on 30 of 32 RGB-D sequences (next best: 19)
+
+All of these results come from a single model trained once solely on monocular video from the synthetic TartanAir dataset.
 
 **Geometric Backend and Learned Correspondence**
 
@@ -699,13 +737,17 @@ Subsequent work has focused on trimming that memory and compute overhead with sp
 
 ### 6.5.4 Recent Trends (2023-2025)
 
-Building directly on DROID-SLAM's differentiable BA paradigm, [DPVO (Teed, Lipson & Deng, 2023)](https://arxiv.org/abs/2208.04726) trades dense all-pairs correlation for sparse patch tracking coupled with a patch-wise recurrent update operator and differentiable BA. Under its evaluation setup, the paper reports roughly one-third the memory footprint and about three times the throughput of DROID-SLAM while preserving competitive accuracy.
+Subsequent learning-based VO work focused on trimming DROID-SLAM's dense memory overhead and feeding learned matching uncertainty directly into geometric optimization.
 
-Taking a complementary angle on learned uncertainty, [MAC-VO (Qiu et al., 2024)](https://arxiv.org/abs/2409.09479) predicts metrics-aware matching covariance for stereo VO, using those learned uncertainties both to select reliable keypoints and to weight residuals inside pose-graph optimization. The paper reports lower trajectory error than compared baselines on benchmarks featuring severe lighting changes and sparse texture, earning the ICRA 2025 Best Paper Award on Robot Perception.
+[DPVO (Teed, Lipson & Deng, 2023)](https://arxiv.org/abs/2208.04726) keeps DROID-SLAM's differentiable BA paradigm but replaces dense all-pairs correlation with sparse patch tracking and a patch-wise recurrent update operator. Under its evaluation setup, DPVO cuts memory usage to roughly one-third and boosts throughput about threefold relative to DROID-SLAM while preserving competitive accuracy.
+
+[MAC-VO (Qiu et al., ICRA 2025)](https://arxiv.org/abs/2409.09479) focuses instead on learned uncertainty, predicting metrics-aware matching covariance for stereo VO. It uses those covariances both to select reliable keypoints and to weight residuals inside pose-graph optimization. Across benchmarks with severe lighting changes and sparse texture, the paper reports lower trajectory error than compared baselines, earning the ICRA 2025 Best Paper Award on Robot Perception.
 
 ---
 
 ## Summary
+
+The table below compares the observation models, state estimators, supported sensors, and key design features of the VO and VIO systems covered here.
 
 | System | Type | Estimation | Sensors | Features |
 |--------|------|-----------|------|-----------|
@@ -715,9 +757,9 @@ Taking a complementary angle on learned uncertainty, [MAC-VO (Qiu et al., 2024)]
 | VINS-Mono | Feature-based | Optimization (sliding window) | Mono + IMU | Robust initialization, 4-DoF loop closure |
 | MSCKF | Feature-based | EKF (sliding window) | Mono/Stereo + IMU | Excludes landmarks from state, null-space projection |
 | OpenVINS | Feature-based | EKF (MSCKF) | Mono/Stereo + IMU | Online calibration, FEJ, research platform |
-| Basalt | Semi-direct | Optimization (sliding window) | Stereo + IMU | NFR, efficient implementation |
+| Basalt | Feature-based (KLT) | Optimization (sliding window) | Stereo + IMU | NFR, efficient implementation |
 | DROID-SLAM | Learned | Differentiable BA | Mono/Stereo/RGBD | Differentiable BA, trained on synthetic data |
 | DPVO | Learned (sparse) | Differentiable BA | Mono | Sparse patches; paper reports lower compute and memory cost than DROID-SLAM under its setup |
 | MAC-VO | Learned + Opt. | Pose graph opt. | Stereo | Metrics-aware covariance, ICRA 2025 Best Paper on Robot Perception |
 
-Across these ten systems, one overarching pattern stands out: whether correspondence comes from ORB descriptors, optical flow, photometric gradients, or recurrent neural updates, camera-based odometry remains bound by projective geometry—and by passive reliance on ambient light. Switching from passive 2D cameras to active 3D LiDAR sensing transforms the geometry of ego-motion estimation once again, trading photometric sensitivity and scale ambiguity for dense metric range measurements, continuous scan distortion, and point cloud registration—the focus of Chapter 7.
+Combining a camera with an IMU yields lightweight, accurate 6-DoF odometry wherever visual texture is available. Yet passive visible-light sensing hits physical limits in low light, severe backlighting, or outdoor scenes that demand direct metric range over tens of meters. Active 3D LiDAR odometry and LIO pipelines (such as LOAM, LIO-SAM, and FAST-LIO) shift the problem to point cloud registration, data association, sensor noise modeling, and intra-scan motion-distortion compensation (→ Chapter 7).

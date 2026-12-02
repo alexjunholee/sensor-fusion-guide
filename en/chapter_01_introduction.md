@@ -1,56 +1,54 @@
-# Chapter 1. Why Sensor Fusion
+# Ch.1 — Why Sensor Fusion
 
-Every autonomous vehicle, drone, or service robot starts with the same perceptual challenge: choosing which sensors to trust to understand the world. Because no single sensor sees everything reliably under all conditions, sensor fusion begins where individual sensors fall short. This chapter examines the physical limits of core robotic sensors, classifies the ways their measurements can be combined, compares system coupling architectures, and maps out how deep learning has reshaped—and where it still relies on—classical estimation theory.
+To move through real-world environments, an autonomous vehicle, drone, or service robot must continuously determine its own pose and the surrounding structure. Yet no real-world sensor provides complete information under all conditions. Cameras falter when light is scarce, GNSS signals fluctuate between tall buildings, and integrating inertial sensors alone without external aiding causes large position drift within seconds. Because each sensor measures a different physical quantity and relies on a distinct operating principle, sensor fusion combines outputs across multiple sensors to fill in each other's gaps.
 
 ---
 
 ## 1.1 Limitations of a Single Sensor
 
-Every sensor observes the environment through a specific physical principle, and that very principle dictates both its strengths and its blind spots. Understanding these failure modes is the first step toward combining sensors effectively.
+A sensor's weaknesses stem not from vague underperformance, but from the physical principle it relies on. Examining what each sensor measures and where it breaks down clarifies why multiple sensors must be combined.
 
 ### Camera Limitations
 
-Cameras capture rich semantic and geometric detail at low cost, yet passive optical imaging breaks down under several common operating conditions.
+**Illumination dependence.** Because a camera passively receives ambient light reflected off objects, image quality deteriorates sharply at night, inside tunnels, or against strong backlighting. Auto-exposure helps within limits, but once scene brightness exceeds the sensor's dynamic range, bright areas clip to saturation or dark areas fall into underexposure.
 
-**Illumination dependence.** Because a camera passively detects reflected ambient light, image quality deteriorates sharply at night, inside tunnels, or against strong backlighting. Auto-exposure helps within limits, but once a scene's contrast exceeds the sensor's dynamic range, saturation or underexposure becomes unavoidable.
+**Scale ambiguity.** Projecting a 3D scene onto a 2D image plane discards depth. For example, a 1 m object at 2 m and a 10 m object at 20 m project to the same image size. Because of this scale ambiguity, monocular visual odometry alone can recover trajectories only up to an arbitrary scale factor rather than true meters. Determining metric distance requires a stereo baseline, measurements from another sensor, or prior knowledge of object size.
 
-**Scale ambiguity.** Projecting a 3D scene onto a 2D image plane discards depth. Without additional constraints, a 1 m object at 2 m and a 10 m object at 20 m occupy the same footprint in the image. Consequently, monocular visual odometry cannot recover absolute metric scale from projective geometry alone; doing so requires stereo baselines, fusion with metric sensors such as an IMU, or prior knowledge of object size.
+**Textureless environments.** Along blank white walls, long uniform corridors, or featureless paved roads, extracting feature points and tracking them to the next frame becomes difficult. Direct visual odometry, which uses pixel intensities instead of keypoints, hits the same limit when photometric gradients are insufficient.
 
-**Textureless environments.** Feature-based pipelines rely on distinct corners and edges, which vanish along blank white walls, long uniform corridors, or wide asphalt roads. Direct visual odometry suffers similarly whenever intensity gradients are too weak to constrain motion.
-
-**Motion blur.** Rapid vehicle motion or sharp angular rotation smears pixel intensities across the frame, degrading both keypoint extraction and descriptor matching.
+**Motion blur.** Rapid platform motion or sharp rotation blurs the image over the exposure window, degrading both keypoint extraction and matching.
 
 ### LiDAR Limitations
 
-Unlike passive cameras, LiDAR (Light Detection And Ranging) actively emits laser pulses and measures time-of-flight to deliver accurate 3D geometry independent of ambient light. Even so, laser ranging carries distinct trade-offs.
+Unlike passive cameras, LiDAR (Light Detection And Ranging) actively emits laser pulses and measures time-of-flight to obtain accurate 3D range even in darkness, though it carries its own physical constraints.
 
-**Absence of texture information.** While LiDAR captures 3D structure with high precision, it records virtually no color or visual texture—and although some units report return intensity, that signal is far sparser than an RGB image. As a result, place recognition often struggles in geometrically repetitive environments such as street canyons lined with nearly identical buildings.
+**Absence of texture information.** While LiDAR captures 3D geometry clearly, it records almost no color or visual texture. Even though many units also record return intensity, it provides far less visual detail than a camera image. As a result, place recognition is difficult in geometrically repetitive spaces such as streets lined with similar buildings.
 
-**Weather and environmental sensitivity.** Rain, fog, snow, and airborne dust scatter laser pulses, generating dense clouds of ghost points and sharply shrinking effective range. Returns also become erratic on dark, low-reflectivity targets or specular surfaces such as glass and polished metal.
+**Weather and environmental sensitivity.** Rain, fog, snow, or airborne dust scatters laser beams in mid-air, producing ghost points and shrinking effective range. Range measurements also become unstable on dark, light-absorbing targets or specular surfaces such as glass and metal.
 
-**Resolution and cost.** Mechanical spinning units span 16 to 32 vertical channels in entry-level models, 64 channels in reference sensors like the Velodyne HDL-64E used in KITTI, and up to 128 channels at the high end—where prices range from several thousand to tens of thousands of dollars. Solid-state LiDARs bring costs down significantly, though typically at the expense of a narrower field of view (FoV).
+**Low resolution and cost.** Mechanical spinning LiDARs range from 16 to 32 vertical channels in entry-level models, to 64 channels in the HDL-64E used in KITTI, and up to 128 channels in high-end models. Unit price rises steeply with channel count. Solid-state LiDARs without moving parts have lowered unit cost, at the expense of a narrower field of view (FoV).
 
 ### IMU Limitations
 
-An inertial measurement unit (IMU) measures linear acceleration and angular velocity at high rates (typically 100 Hz–1 kHz) without relying on external signals or lighting. That environmental independence comes at a steep mathematical price: errors accumulate whenever inertial measurements are integrated over time.
+An inertial measurement unit (IMU) is a proprioceptive sensor that measures the acceleration and angular velocity of the body it is mounted on at high rates (100 Hz–1 kHz). While independent of external conditions and lighting, measurement errors accumulate rapidly during integration.
 
-**Drift.** Computing velocity and position from raw inertial readings requires integrating once for velocity and twice for position, causing sensor biases and noise to compound rapidly. In particular, a constant accelerometer bias drives position error quadratically in $t^2$. Because real-world drift depends heavily on sensor grade, thermal compensation, initialization quality, motion profile, and external aiding, an IMU's grade alone never guarantees a fixed error bound after a given interval:
+**Drift.** Integrating IMU acceleration and angular velocity to obtain velocity and position integrates sensor biases and noise as well. A constant accelerometer bias creates a position error term proportional to $t^2$, and the approximate magnitude of position error can be estimated as:
 
 $$\delta \mathbf{p}(t) \approx \frac{1}{2} \mathbf{b}_a \, t^2 + \frac{1}{\sqrt{3}} \sigma_a \, t^{3/2}$$
 
-where $\mathbf{b}_a$ is the accelerometer bias and $\sigma_a$ is the acceleration noise density. Even a modest bias of $0.01\,\text{m/s}^2$ produces 0.5 m of position error in just 10 seconds.
+where $\mathbf{b}_a$ is the accelerometer bias and $\sigma_a$ is the acceleration noise density. Even a bias of $0.01\,\text{m/s}^2$ yields a position error of 0.5 m after 10 seconds. However, actual drift rates vary widely with sensor grade, thermal compensation, initialization, motion profile, and the availability of external aiding. It is therefore difficult to assign a uniform position error bound for a given number of seconds or minutes from IMU grade alone.
 
-**Absence of an absolute reference.** Because an IMU senses only relative motion, it cannot determine global position or heading on its own. Stationary periods—or intervals where the accelerometer cleanly observes gravity—allow roll and pitch alignment, yet yaw remains unobservable to a standalone IMU. Anchoring heading requires an external reference such as a magnetometer, GNSS course, or alignment against a camera or LiDAR map.
+**Absence of an absolute reference.** An IMU measures angular velocity and specific force (acceleration minus gravity). Because both quantities capture rates of change in motion, even highly accurate integration yields only position and attitude relative to the starting point; global position and absolute heading must come from an external reference. When the accelerometer reliably senses the direction of gravity, as during stationary intervals, roll and pitch can be aligned. By contrast, yaw cannot be determined by an IMU alone and requires external observations such as a magnetometer, GNSS course, or alignment against a camera or LiDAR map.
 
 ### GNSS Limitations
 
-Global Navigation Satellite Systems (GNSS) fill that global-reference gap outdoors, but satellite signals are fragile and slow to update.
+A Global Navigation Satellite System (GNSS) provides global position anywhere outdoors under an open sky. In autonomous driving and urban robotics, however, satellite reception, update rate, and standalone positioning accuracy impose clear limits.
 
-**Obstructed environments.** Indoors, inside tunnels, or beneath tall buildings in dense urban canyons, satellite signals are blocked or bounce off structures via multipath propagation, easily introducing tens of meters of position error.
+**Obstructed environments.** Indoors, inside tunnels, or beneath tall buildings in dense urban canyons, satellite signals are blocked or bounce off building walls via multipath propagation, easily introducing tens of meters of position error.
 
-**Update rate.** Most receivers output fixes at just 1–10 Hz, too slow to capture agile maneuvers or rapid platform dynamics on their own.
+**Update rate.** GNSS receivers typically output fixes at 1–10 Hz, which is too slow to track agile platform motion in real time.
 
-**Precision limits.** Standard single-point positioning offers only meter-level accuracy. Real-Time Kinematic (RTK) processing narrows that error to the centimeter scale, but demands a nearby base station or correction stream and requires initial convergence time before achieving a fixed solution.
+**Precision limits.** Standalone positioning with a single receiver remains accurate only to a few meters. Real-Time Kinematic (RTK) processing improves accuracy to the centimeter level, but requires correction data from a base station and takes time for the initial solution to converge.
 
 ### Complementarity of Sensor Limitations
 
@@ -63,37 +61,34 @@ Comparing these four core sensors side by side reveals a clear pattern: nearly e
 | Relative motion (long-term) | △ (drift) | △ (drift) | ✗ (diverges) | ✓ |
 | High-frequency motion capture | ✗ | ✗ | ✓ | ✗ |
 | Illumination independence | ✗ | ✓ | ✓ | ✓ |
-| Weather robustness | △ | ✗ | ✓ | ✓ |
+| Weather robustness | △ | △ | ✓ | ✓ |
 | 3D geometric information | △ (depth ambiguous) | ✓ | ✗ | ✗ |
 | Texture / semantic information | ✓ | ✗ | ✗ | ✗ |
 | Indoor operation | ✓ | ✓ | ✓ | ✗ |
 | Cost | Low | High | Medium–Low | Medium |
 
-No single sensor covers every row of this table reliably. Sensor fusion provides a principled framework for turning these complementary traits into a consistent state estimate—which raises the next question: in what distinct ways can sensors be combined?
+No single sensor fills every row of this table with `✓`. Cameras capture rich color and texture but struggle with depth and illumination, while LiDAR measures 3D geometry accurately but is expensive and lacks texture. IMUs handle high-frequency motion well but drift quickly, whereas GNSS provides global coordinates yet drops out indoors and in urban canyons. Ultimately, the core problem is how to combine sensors governed by different physical principles.
 
 ---
 
 ## 1.2 Taxonomy of Sensor Fusion
 
-Sensor fusion combines measurements from multiple sensors to achieve accuracy and robustness beyond what any standalone sensor can deliver. Depending on how their physical observations relate, fusion strategies fall into three primary categories.
+Depending on how each sensor contributes information relative to the others, sensor fusion falls into three categories: complementary, competitive, and cooperative fusion.
 
 ### Complementary Fusion
 
-Complementary fusion pairs sensors that measure different physical quantities so each compensates for what the other misses. Because each modality observes a distinct subset of the system state, combining them reveals state variables that remain unobservable to either sensor alone.
+Complementary fusion pairs sensors that measure different physical quantities so each observes a distinct part of the full state. Combining them makes state components observable that remain unobservable to either sensor alone.
 
-**Representative example: Camera + IMU (Visual-Inertial Odometry)**
+**Representative example: Camera + IMU (Visual-Inertial Odometry, VIO)**
 
-- The camera tracks 6-DoF relative motion well, yet lacks metric scale and struggles during fast maneuvers.
-- The IMU supplies high-rate acceleration and angular velocity to bridge gaps between image frames; given sufficient motion excitation, metric acceleration paired with visual constraints renders scale observable, while gravity measurements anchor roll and pitch.
-- Together, the IMU supplies metric scale and inter-frame dynamics, while visual observations continuously bound inertial drift.
+- The camera tracks relative 6-DoF pose changes well, yet lacks metric scale in a monocular setup and loses feature tracks under fast motion.
+- The IMU measures acceleration and angular velocity at high rate to bridge fast motion between camera frames. Under sufficient motion excitation, metric acceleration combines with visual geometric constraints to resolve unknown scale, and the accelerometer also provides the direction of gravity.
+- Conversely, visual observations from the camera periodically bound the drift accumulated during IMU integration.
 
 **Representative example: GNSS + IMU**
 
-- GNSS provides low-rate (1–10 Hz) absolute global positions.
-- The IMU tracks high-rate (hundreds of Hz) local motion between fixes.
-- When satellite signals drop out inside a tunnel, the IMU bridges the outage over the short term; once GNSS returns, global fixes reset the accumulated inertial drift.
-
-The core benefit of complementary fusion is **extended observability**: state components hidden from one sensor become directly observable through another.
+- GNSS outputs global positions at 1–10 Hz, while the IMU tracks relative motion at hundreds of Hz.
+- When satellite signals drop out inside a tunnel, IMU integration continues navigation; once GNSS returns outside, accumulated inertial drift is corrected immediately.
 
 ### Competitive Fusion
 
@@ -109,45 +104,44 @@ Competitive fusion deploys multiple sensors measuring the same physical quantity
 
 $$\hat{\mu} = \frac{\sigma_2^2 z_1 + \sigma_1^2 z_2}{\sigma_1^2 + \sigma_2^2}, \quad \sigma_{\text{fused}}^2 = \frac{\sigma_1^2 \sigma_2^2}{\sigma_1^2 + \sigma_2^2}$$
 
-Provided the underlying assumptions hold—unbiased, independent Gaussian measurements with accurately calibrated variances—the fused variance satisfies $\sigma_{\text{fused}}^2 < \min(\sigma_1^2, \sigma_2^2)$. Ignoring cross-correlation or mis-specifying variances breaks that guarantee. Notice that this inverse-variance weighting is simply a scalar Kalman measurement update for an independent observation.
+If the two measurements are indeed independent and their variances are known accurately, the fused variance satisfies $\sigma_{\text{fused}}^2 < \min(\sigma_1^2, \sigma_2^2)$, making the combined estimate always more accurate than either sensor alone. Conversely, if the measurements share common error sources and become correlated, or if the variances are underestimated, this inequality breaks down. This expression is identical to the Kalman filter update step for a single scalar observation.
 
 **Representative example: multi-LiDAR systems**
 
-Mounting multiple LiDAR units around a vehicle widens total coverage and creates redundant observations in overlapping zones. In practice, sensor count and placement balance detection range, blind spots, hardware cost, and redundancy requirements.
+Mounting multiple LiDAR units around a vehicle widens total FoV and provides repeated observations of the same objects in overlapping regions. How many units to mount and where to place them depend on target detection range, body occlusion, cost, and fault-tolerance requirements.
 
 ### Cooperative Fusion
 
-Cooperative fusion synthesizes **new information** from raw multi-sensor data that no single sensor could generate on its own.
+Cooperative fusion combines raw data from different sensors to produce new physical quantities or representations that no single sensor could extract on its own.
 
 **Representative example: Stereo Vision**
 
-- Two horizontally offset cameras image the same scene simultaneously, allowing pixel disparity to be matched across views.
-- Triangulating that disparity recovers dense 3D depth.
-- Neither camera can resolve depth from a single frame alone, yet their cooperation creates a new geometric quantity.
+- Two camera images yield the difference in projected location of the same 3D point, namely disparity.
+- Using disparity and the distance between the two cameras (the baseline), triangulation computes depth. Two cameras cooperate to recover the depth lost by a single camera.
 
 **Representative example: Camera + LiDAR → colored point cloud**
 
-- Accurate 3D LiDAR points are projected onto synchronized camera frames to sample RGB values.
-- The resulting colored point cloud unites LiDAR's metric geometry with the camera's visual texture—an output unattainable from either sensor individually.
-- Real-time systems such as [R3LIVE (Lin et al., 2022)](https://arxiv.org/abs/2109.07982) maintain and update such dense colored maps online.
+- 3D LiDAR points are projected onto camera images to attach color information to each point.
+- The resulting colored point cloud stores both LiDAR's accurate geometry and the camera's texture in a single data structure. Systems such as [R3LIVE (Lin et al., 2022)](https://arxiv.org/abs/2109.07982) perform this fusion in real time.
 
 **Representative example: Radar + Camera → adverse-weather perception**
 
-- Fusing radar Doppler measurements with camera imagery enables simultaneous object classification and radial velocity estimation even in heavy fog or rain.
+- Overlaying camera imagery onto relative velocity measured directly by radar via the Doppler effect identifies both the velocity and class of moving objects even in rain or fog.
 
-These three categories are not mutually exclusive; production systems routinely weave all three together. A self-driving stack, for instance, may combine cooperative camera–LiDAR fusion for colored mapping, complementary camera–IMU fusion for VIO, and competitive multi-LiDAR coverage for redundancy.
+In real robotics systems, all three categories coexist on a single platform. For example, an autonomous vehicle binds cameras and LiDAR into a colored point cloud (cooperative), runs VIO with a camera and IMU (complementary), and overlaps multiple LiDARs to eliminate blind spots (competitive).
+
+While this classification distinguishes *what information* sensors exchange, designing an actual software pipeline depends equally on *where in the pipeline* their data are combined.
 
 ---
 
-## 1.3 Classification by Coupling Level: Loosely vs Tightly vs Ultra-tightly Coupled
+## 1.3 Classification by Coupling Level
 
-Beyond *what* physical quantities sensors observe, fusion architectures differ in *where* their data meets inside the estimation pipeline. This coupling depth directly governs accuracy, engineering complexity, and failure behavior.
+Fusion architectures fall into three levels depending on where sensor data enter the estimation pipeline. Systems can merge the final outputs computed by each sensor module at the top, or integrate measurements deep inside internal tracking loops at the signal level. Moving the fusion point lower reduces information loss, while increasing implementation complexity and inter-module coupling.
 
 ### Loosely Coupled
 
-In a loosely coupled architecture, each sensor runs its own self-contained estimator and only high-level outputs—such as poses or velocities—are merged downstream.
+In a loosely coupled architecture, each sensor runs an independent subsystem to compute its own estimate, and only those outputs are merged by a top-level fusion module.
 
-**Structure:**
 ```
 Sensor A → [Subsystem A] → Estimate A ─┐
                                         ├─→ [Fusion] → Final estimate
@@ -156,13 +150,11 @@ Sensor B → [Subsystem B] → Estimate B ─┘
 
 **Representative example: Independent VO + independent LiDAR odometry → EKF fusion**
 
-- Visual odometry produces an independent pose stream.
-- LiDAR odometry produces a separate pose stream.
-- A downstream EKF blends both pose outputs into a unified trajectory estimate.
+Visual odometry and LiDAR odometry compute 6-DoF poses independently with their own algorithms, and an EKF layered on top merges both pose estimates into the final trajectory.
 
 **Advantages:**
 - **Modularity**: individual subsystems can be built, validated, and swapped out independently.
-- **Simplicity**: the top-level fusion filter remains lightweight and easy to reason about.
+- **Simplicity**: because the fusion stage handles low-dimensional inputs, its design stays relatively straightforward.
 - **Partial failure isolation**: if one pipeline stalls or fails, the fusion node can fall back on the surviving subsystems.
 
 **Disadvantages:**
@@ -172,9 +164,8 @@ Sensor B → [Subsystem B] → Estimate B ─┘
 
 ### Tightly Coupled
 
-Tightly coupled systems bypass intermediate pose estimates altogether, feeding **raw measurements** from every sensor into one unified estimator.
+To avoid the information loss and double counting of loose coupling, raw measurements from all sensors must enter a single estimator directly without passing through intermediate estimates.
 
-**Structure:**
 ```
 Sensor A → raw measurement A ─┐
                                 ├─→ [Single Estimator] → Final estimate
@@ -183,8 +174,7 @@ Sensor B → raw measurement B ─┘
 
 **Representative example: [VINS-Mono (Qin et al., 2018)](https://arxiv.org/abs/1708.03852)**
 
-- Raw 2D feature tracks from the camera and raw inertial measurements from the IMU enter a single sliding-window nonlinear optimizer.
-- The joint objective minimizes visual reprojection residuals alongside IMU preintegration residuals:
+VINS-Mono combines camera feature observations and IMU acceleration and angular velocity measurements in a single sliding-window nonlinear optimization. The cost function puts camera reprojection errors and IMU preintegration residuals into one equation and solves for the full state by minimizing their sum:
 
 $$\min_{\mathcal{X}} \left\{ \sum_{(i,j) \in \mathcal{B}} \| \mathbf{r}_{\text{IMU}}(\mathbf{x}_i, \mathbf{x}_j) \|^2_{\mathbf{P}_{ij}} + \sum_{(i,l) \in \mathcal{C}} \| \mathbf{r}_{\text{cam}}(\mathbf{x}_i, \mathbf{f}_l) \|^2_{\mathbf{\Sigma}_l} \right\}$$
 
@@ -192,16 +182,16 @@ where $\mathbf{r}_{\text{IMU}}$ is the IMU preintegration residual, $\mathbf{r}_
 
 **Representative example: [FAST-LIO2 (Xu et al., 2022)](https://arxiv.org/abs/2107.06829)**
 
-- Raw LiDAR points and IMU measurements are fused directly inside a single iterated error-state Kalman filter.
+Without separately extracting edge or planar features, raw LiDAR points and IMU measurements are registered directly inside a single iterated error-state Kalman filter.
 
 **Representative example: [LIO-SAM (Shan et al., 2020)](https://arxiv.org/abs/2007.00258)**
 
-- LiDAR feature constraints, IMU preintegration factors, and GNSS position factors are jointly optimized in one factor graph.
+LiDAR feature points, IMU preintegration factors, and GNSS position measurements are jointly optimized in a single factor graph.
 
 **Advantages:**
 - **Information preservation**: retaining raw residuals and individual measurement covariances avoids premature compression loss, though final accuracy still hinges on modeling fidelity, linearization points, and outlier rejection.
 - **Cross-state calibration**: when extrinsics, time offsets, or sensor biases are augmented into the state under sufficient motion excitation, visual or LiDAR residuals directly help refine IMU biases and calibration parameters.
-- **Graceful degradation potential**: when one modality temporarily drops out, remaining sensors can still constrain shared states—provided the estimator incorporates explicit failure detection and observability checks rather than relying on tight coupling alone.
+- **Graceful degradation potential**: even when one sensor's measurements degrade, other sensors can continue estimation as long as they sufficiently constrain that state, provided that failure detection and observability analysis are in place.
 
 **Disadvantages:**
 - **Implementation complexity**: every sensor's observation and noise model must live inside one codebase, complicating design and debugging.
@@ -210,16 +200,15 @@ where $\mathbf{r}_{\text{IMU}}$ is the IMU preintegration residual, $\mathbf{r}_
 
 ### Ultra-tightly Coupled
 
-Ultra-tightly coupled (or deeply coupled) fusion pushes integration down to the **signal level**, a paradigm used primarily in GNSS/INS navigation.
+Ultra-tightly coupled fusion pushes integration one step further down to the internal signal-processing level of a sensor, a term used primarily in GNSS/INS navigation.
 
 **Representative example: GNSS/INS ultra-tight integration**
 
-- Whereas tightly coupled GNSS/INS feeds decoded pseudoranges from the receiver into a navigation filter, ultra-tight integration feeds the INS's predicted Doppler and velocity back into the receiver's internal code and carrier tracking loops.
-- Knowing platform dynamics externally allows the receiver to narrow its tracking-loop bandwidth, rejecting noise and maintaining satellite lock under heavy interference or weak signals.
+Whereas tightly coupled GNSS/INS feeds pseudoranges computed by the GNSS receiver into a navigation filter, ultra-tight integration feeds the INS's predicted platform velocity back into the receiver's internal code and carrier tracking loops. Because the INS informs the receiver of vehicle or platform motion in advance, the tracking loops do not need to track large Doppler shifts directly and can narrow their bandwidth substantially. A narrower bandwidth admits less noise, preserving satellite lock even under heavy interference or weak signals.
 
 **Analogous concepts in vision:**
 
-In visual-inertial systems, the closest parallel is using IMU predictions to restrict feature-matching search windows or to compensate motion blur directly at the image level. By contrast, VINS-Mono does not fall into this category: its front end tracks keypoints with standard KLT optical flow, while IMU measurements enter through preintegration in the back end and initialization.
+In visual-inertial systems, the closest parallel is using IMU predictions to restrict feature-matching search windows or to compensate motion blur directly at the image level. By contrast, VINS-Mono does not fall into this category: its frontend tracks keypoints with standard KLT optical flow, while IMU measurements enter through preintegration in the backend and initialization.
 
 ### Comparison of Coupling Levels
 
@@ -234,42 +223,48 @@ The following table contrasts the trade-offs across all three coupling architect
 | Partial failure handling | Easy | Requires design | Difficult |
 | Representative systems | Independent VO + LO → EKF | VINS-Mono, LIO-SAM, FAST-LIO2, ORB-SLAM3 | GNSS/INS deep integration |
 
-Most open-source VIO and LIO pipelines adopt a **tightly coupled** design. Loosely coupled architectures remain attractive when rapid modularity matters, since swapping subsystems is straightforward despite the information lost to intermediate summaries. Ultra-tight coupling demands low-level access to internal receiver loops or sensor hardware, limiting its use to specialized domains. Pushing tight coupling across three modalities, [FAST-LIVO2 (Zheng et al., 2024)](https://arxiv.org/abs/2408.14035) unifies LiDAR, IMU, and camera measurements inside one framework and reports gains in both accuracy and throughput under its benchmark evaluation protocol.
+Most widely used open-source VIO and LIO pipelines, such as VINS-Mono, FAST-LIO2 and LIO-SAM, adopt a tightly coupled design. Ultra-tight coupling requires direct access to internal sensor signals and tracking loops, limiting its range of application. More recently, [FAST-LIVO2 (Zheng et al., 2025)](https://arxiv.org/abs/2408.14035) unifies LiDAR, IMU, and camera measurements inside a single estimator, reporting gains in accuracy and throughput under its benchmark evaluation protocol.
+
+These coupling architectures all rest on probabilistic estimation and geometry. As learning-based methods entered the pipeline, the division of labor across stages began to shift.
 
 ---
 
-## 1.4 Classical vs Learning-based: What Deep Learning Changed and What It Did Not
+## 1.4 What Deep Learning Changed and What It Did Not
 
-For decades, sensor fusion rested on **classical** probabilistic estimation (Kalman filters, factor graphs) paired with geometric algorithms (epipolar geometry, ICP). Since the mid-2010s, deep learning has transformed parts of that stack—especially front-end perception—while leaving the mathematical core of state estimation surprisingly intact.
+For decades, sensor fusion relied on probabilistic estimation such as Kalman filters and factor graphs paired with geometric methods such as epipolar geometry and ICP. As deep learning reshaped computer vision in the mid-2010s, learning-based approaches rapidly entered sensor fusion as well, yet not every stage of the pipeline was replaced to the same degree.
 
 ### What Deep Learning Changed
 
-**Feature extraction and matching.** Classical pipelines relied on handcrafted descriptors such as SIFT and ORB. [SuperPoint (DeTone et al., 2018)](https://arxiv.org/abs/1712.07629) learns keypoint detection and description jointly via self-supervision, holding up far better across lighting and viewpoint shifts. Building on learned keypoints, [SuperGlue (Sarlin et al., 2020)](https://arxiv.org/abs/1911.11763) uses graph neural networks (GNNs) and attention to solve feature matching with fewer mismatches than nearest-neighbor search on handcrafted descriptors. **Detector-free** matchers such as [LoFTR (Sun et al., 2021)](https://arxiv.org/abs/2104.00680) and [RoMa (Edstedt et al., 2024)](https://arxiv.org/abs/2305.15404) dispense with explicit keypoint detection altogether, establishing dense correspondences even across low-texture surfaces. While learned matchers outperform classical baselines on many public benchmarks, real-world deployment still demands evaluating inference latency, memory footprint, and domain shift.
+**Feature extraction and matching.** Classical pipelines relied on handcrafted descriptors such as SIFT and ORB. [SuperPoint (DeTone et al., 2018)](https://arxiv.org/abs/1712.07629) learns keypoint detection and description jointly in a single network via self-supervision, maintaining stable keypoints across large changes in lighting and viewpoint. Building on learned keypoints, [SuperGlue (Sarlin et al., 2020)](https://arxiv.org/abs/1911.11763) uses graph neural networks (GNNs) and attention to match keypoints between two images with fewer mismatches than nearest-neighbor search. Detector-free matchers such as [LoFTR (Sun et al., 2021)](https://arxiv.org/abs/2104.00680) and [RoMa (Edstedt et al., 2024)](https://arxiv.org/abs/2305.15404) dispense with explicit keypoint detection altogether, establishing dense correspondences even across low-texture walls and floors.
 
-**Place Recognition.** [NetVLAD (Arandjelović et al., 2016)](https://arxiv.org/abs/1511.07247) replaces hand-engineered bag-of-words pooling with a differentiable VLAD layer over CNN features, achieving stronger recall on evaluated image-retrieval benchmarks. More recently, [AnyLoc (Keetha et al., 2023)](https://arxiv.org/abs/2308.00688) pairs foundation-model DINOv2 features with unsupervised VLAD across diverse environments. Because learned descriptors differ sharply from DBoW2 in both input representation and compute cost, fair comparisons require testing them within the same dataset and geometric-verification pipeline.
+Even with high scores on public benchmarks, deployment on a real vehicle or robot still requires measuring inference latency, memory footprint, and behavior under domain shift on embedded hardware.
 
-**Monocular depth estimation.** Although single-view projective geometry cannot resolve absolute scale, data-driven priors can infer plausible depth cues from context alone. [Depth Anything (Yang et al., 2024)](https://arxiv.org/abs/2401.10891) learns robust relative depth from massive training sets; [Depth Anything V2 (Yang et al., 2024)](https://arxiv.org/abs/2406.09414) sharpens fine detail using synthetic supervision and large-scale pseudo-labeling; and [Metric3D v2 (Hu et al., 2024)](https://arxiv.org/abs/2404.15506) targets zero-shot metric depth prediction. Even so, before feeding learned depth into a fusion filter or optimizer, practitioners must characterize its scale bias and uncertainty on the target camera and operating domain.
+**Place recognition.** [NetVLAD (Arandjelović et al., 2016)](https://arxiv.org/abs/1511.07247) aggregates CNN features through a learnable VLAD layer into a place descriptor, achieving higher recall than prior image-retrieval methods on the paper's benchmarks. Subsequently, [AnyLoc (Keetha et al., RA-L 2024)](https://arxiv.org/abs/2308.00688) combines DINOv2 features with unsupervised VLAD without additional retraining, validating performance across diverse environments including indoor, aerial, and underwater scenes. Because these neural retrieval methods differ substantially from classical DBoW2 in both feature representation and computational cost, fair comparison requires testing them side by side on the same dataset under an identical verification protocol.
 
-**Map representations.** Neural Radiance Fields (NeRF) encode scenes implicitly in neural network weights, whereas 3D Gaussian Splatting models scenes as collections of optimized 3D Gaussians. NeRF-SLAM and Gaussian Splatting SLAM bring photorealistic rendering directly into mapping, offering an expressive alternative to traditional sparse point clouds and voxel grids.
+**Monocular depth estimation.** Although single-view projective geometry cannot resolve absolute scale, [Depth Anything (Yang et al., 2024)](https://arxiv.org/abs/2401.10891) broadened the generality of monocular relative depth estimation by training on massive unlabeled datasets. Its successor, [Depth Anything V2 (Yang et al., 2024)](https://arxiv.org/abs/2406.09414), trains a teacher model on synthetic images and generates large-scale pseudo-labels on real images to obtain finer depth maps. Meanwhile, [Metric3D v2 (Hu et al., 2024)](https://arxiv.org/abs/2404.15506) targets zero-shot metric depth prediction on unseen cameras.
 
-**Event cameras.** Alongside deep learning, neuromorphic event cameras have matured as an alternative sensing modality. Rather than capturing full frames at fixed intervals, each pixel asynchronously reports brightness changes with microsecond resolution and wide dynamic range. As surveyed in [event camera survey (Chakravarthi et al., 2024)](https://arxiv.org/abs/2408.13627), event-based VIO and SLAM fuse event streams with conventional frame cameras to survive extreme high-speed motion and low-light conditions.
+Even so, before feeding learned depth into sensor fusion, scale bias and prediction uncertainty must be verified on the target camera and operating environment.
+
+**Map representations.** Ways of representing 3D scenes have also changed. NeRF compresses an entire space into the weights of a single neural network, whereas 3D Gaussian Splatting models a scene as a collection of 3D Gaussian ellipsoids whose positions and shapes are optimized. As a result, maps built by NeRF-SLAM or Gaussian Splatting SLAM can be photorealistically re-rendered from arbitrary viewpoints, unlike traditional point maps or voxel grids.
+
+**Event cameras.** Apart from deep learning, sensor hardware itself is also changing. Event cameras, also known as neuromorphic vision sensors, do not capture full frames at fixed intervals. Instead, each pixel asynchronously records brightness changes as they occur, achieving microsecond temporal resolution and a wide dynamic range. In the [event camera survey (Chakravarthi et al., 2025)](https://arxiv.org/abs/2408.13627), the main applications likewise center on event-based VO and SLAM for high-speed motion and low-light environments, as well as fusion with conventional frame cameras.
 
 ### What Deep Learning Did Not Change
 
-**State estimation backends.** Probabilistic frameworks such as Kalman filters and factor graph optimization remain the backbone of multi-sensor estimation for four enduring reasons:
+**State estimation backends.** Even as recognition and feature extraction move toward deep learning, the backend of practical systems such as VINS-Mono, LIO-SAM, and FAST-LIO2 continues to rely on Kalman filters and factor graph optimization for four reasons:
 
-1. **Explicit uncertainty propagation**: Kalman filters and factor graphs propagate state covariances systematically under assumed noise models. Consistency still requires guarding against model mismatch, linearization errors, and unmodeled correlations—and learned front-end observations need explicit uncertainty calibration—but the mathematical machinery for fusing heterogeneous uncertainties stays intact.
-2. **Physical models and constraints**: rigid-body kinematics and inertial dynamics can be written directly into state transitions and residual factors. While soft priors alone cannot prevent every unphysical estimate, hard physical constraints can be enforced cleanly through manifold parameterizations and constrained optimization.
-3. **Training data vs. physical calibration**: classical estimators do not require massive supervised datasets to operate, though they still depend on accurate calibration, noise tuning, and validation logs. Learned modules add the burden of curating training distributions and managing supervision assumptions.
-4. **Generalization**: end-to-end learned odometry often degrades when deployed outside its training domain. Geometric pipelines are hardly immune to poor texture, harsh lighting, dynamic clutter, or sensor noise, yet their failure modes are interpretable and they deploy to new platforms without retraining.
+1. **Explicit uncertainty propagation**: Kalman filters and factor graphs directly propagate and compute state uncertainty from explicit observation models and covariance matrices. If the model is inaccurate or linearization and correlations are mishandled, that covariance also loses reliability, and observations from learned modules require separate uncertainty calibration when fed into the estimator.
+2. **Physical models and constraints**: rigid-body kinematics and inertial dynamics can be written directly into state transitions and residual factors, and hard physical constraints can be enforced explicitly through optimization or parameterization so only physically valid solutions remain.
+3. **Training data vs. calibration**: model-based estimators operate without large-scale supervised datasets. Sensor calibration, noise-parameter tuning, and validation data are still required, without the added burden of curating training distributions and label quality.
+4. **Generalization**: learned odometry often degrades sharply when entering environments unseen during training (domain shift). Geometric methods are also affected by texture, lighting, dynamic objects, and sensor noise, yet they do not require retraining a model for every new environment.
 
-**LiDAR odometry.** Since [LOAM (Zhang & Singh, 2014)](https://frc.ri.cmu.edu/~zhangji/publications/RSS_2014.pdf), geometric point-cloud registration—including ICP, GICP, and NDT—has remained the standard workhorse for LiDAR odometry. Its mathematical models and degeneracy conditions (such as featureless tunnels) are well understood, and it transfers across sensors without retraining. While learned LiDAR odometry shows competitive numbers on specific benchmarks, its robustness across new LiDAR geometries and environments still requires separate validation.
+**LiDAR odometry.** Since [LOAM (Zhang & Singh, 2014)](https://frc.ri.cmu.edu/~zhangji/publications/RSS_2014.pdf), geometric point-cloud registration (including ICP, GICP, and NDT) has remained the mainstream for LiDAR odometry. The geometric configurations under which these methods degenerate and fail (such as long corridors or open plains) are well characterized, and they deploy across environments without retraining. While learned LiDAR odometry shows competitive scores on specific benchmarks, whether it maintains accuracy across new sensor models and driving environments requires separate validation.
 
-**Calibration.** The planar-checkerboard formulation of [Zhang (2000)](https://doi.org/10.1109/34.888718) remains the standard starting point for camera intrinsic calibration. Although targetless and learning-based calibration methods are active research frontiers, practitioners still benchmark their precision and parameter observability directly against classical target-based protocols.
+**Calibration.** The planar-checkerboard formulation of [Zhang (2000)](https://doi.org/10.1109/34.888718) remains the standard for camera intrinsic calibration, and OpenCV's `calibrateCamera` is implemented on this basis. Targetless calibration and deep-learning parameter estimation are also active research areas, yet their actual precision can only be assessed by comparing them side by side against target-based methods under the same sensor setup and collection conditions.
 
 ### Hybrid Approach
 
-Rather than choosing between classical and learned paradigms, modern systems commonly adopt a **hybrid** architecture that pairs a learned front end with a classical back end:
+In recent practice and research, a hybrid architecture has gained wide adoption, borrowing the expressive power of deep learning at the frontend while retaining the rigor of classical probabilistic and geometric estimators at the backend.
 
 ```
 [Learning-based frontend]         [Classical backend]
@@ -279,27 +274,24 @@ Rather than choosing between classical and learned paradigms, modern systems com
  Place Recognition              Pose Graph SLAM
 ```
 
-- **At the front end**, neural networks extract resilient visual quantities—keypoints, correspondences, monocular depth priors, or semantic masks—from raw sensor streams.
-- **At the back end**, geometric and probabilistic estimators enforce multi-view consistency, propagate uncertainty, and fuse inertial or ranging measurements.
+In this architecture, neural networks extract features, relative depth, or semantic labels from raw sensor data, while geometric and probabilistic estimators receive those outputs to estimate physically and geometrically consistent states over time. A representative example is [DROID-SLAM (Teed & Deng, 2021)](https://arxiv.org/abs/2108.10869), which finds features and dense correspondences with a learned network and then solves directly for camera poses and depth in a differentiable bundle adjustment layer.
 
-[DROID-SLAM (Teed & Deng, 2021)](https://arxiv.org/abs/2108.10869) exemplifies this synthesis: it predicts dense optical flow and confidence weights with a neural network, then solves for camera poses and depth via differentiable bundle adjustment.
+### Classical and Learning-Based Methods by Area
 
-### Technical Lineage Summary
+The table below summarizes how classical and learning-based methods currently stand across core areas.
 
-Throughout this guide, each topic follows a consistent progression: **classical foundations → what deep learning changed → where classical rigor remains essential**. The table below maps that landscape across core fusion subtasks.
-
-| Area | Classical | Learning-based | Relationship in practice |
+| Area | Classical | Learning-based | Practice |
 |------|-----------|---------------|----------|
 | Feature matching | SIFT/ORB + BF/FLANN | SuperPoint+SuperGlue → LoFTR → RoMa | Hybrid |
 | Visual odometry | Feature-based (ORB) / Direct (DSO) | DROID-SLAM, DPV-SLAM | Choice depends on accuracy, compute, and domain |
-| LiDAR odometry | ICP/LOAM | DeepLO-family | Geometry-centered, sometimes with learned components |
-| Place recognition | BoW/VLAD | NetVLAD → AnyLoc | Mixed retrieval frontends, followed by geometric verification |
+| LiDAR odometry | ICP/LOAM | DeepLO-family | Geometry-centered, with learned components |
+| Place recognition | BoW/VLAD | NetVLAD → AnyLoc | Mixed candidate retrieval, geometric verification |
 | Depth estimation | Stereo matching | Mono depth (Depth Anything) | Separate roles for metric stereo and learned priors |
-| Calibration | Target-based | Targetless + learning | Select target or targetless methods by requirements |
+| Calibration | Target-based | Targetless + learning | Choice of target or targetless by requirements |
 | Map representation | Occupancy/TSDF | NeRF / 3DGS | Coexistence |
 | State estimation backend | KF / Factor Graph | End-to-end attempts | Model-based estimator with learned observations |
 
-In practice, learned modules increasingly power perception front ends while model-based estimators bind geometry and uncertainty together at the back end. Rather than drawing a rigid boundary, this split helps engineers cleanly separate each module's inputs, failure modes, and validation metrics.
+Across these areas, a clear division of roles has taken hold: learning-based models extract cues in the perception frontend, while model-based estimators integrate geometric constraints and uncertainty over time in the backend.
 
 ---
 
@@ -307,19 +299,24 @@ In practice, learned modules increasingly power perception front ends while mode
 
 ### Relation to robotics-practice
 
-While robotics-practice surveys Spatial AI broadly, this guide goes deep into **sensor fusion, localization, and retrieval**.
+While robotics-practice covers the introductory background of Spatial AI broadly, this guide goes deep into sensor fusion, localization, and retrieval down to equations and implementation.
 
-- Where robotics-practice summarizes EKF and particle filters in one or two pages, this guide develops full mathematical derivations from the Kalman filter through the error-state Kalman filter (ESKF), IMU preintegration, and factor graph optimization (→ Chapter 4).
-- Where robotics-practice introduces sensors conceptually, this guide derives each sensor's **noise model and observation equations** explicitly in mathematical and executable form.
-- Introductory material already covered in robotics-practice is cross-referenced rather than repeated, keeping the focus on analytical depth and implementation detail.
+- Extending beyond overviews of the EKF and particle filter (PF), it develops derivations from the Kalman filter through the error-state Kalman filter (ESKF), IMU preintegration, and factor graph optimization (→ Chapter 4).
+- Each sensor's noise model and observation equations are derived directly from physical principles and verified in code.
 
 ### Target Audience
 
-This guide is written for robotics engineers and researchers with working familiarity in four areas:
+This guide is written for robotics beginners and practicing engineers with working familiarity in the following fundamentals:
 
 - **Linear algebra**: matrix operations, eigendecomposition, and singular value decomposition (SVD)
-- **Probability**: probability distributions, conditional probability, Bayes' theorem, and multivariate Gaussians
+- **Probability**: probability distributions, conditional probability, Bayes' theorem, and Gaussian distributions
 - **Basic optimization**: least squares and gradient descent
-- **Python**: reading and running numerical code built on NumPy and SciPy
+- **Python**: reading and running code built on NumPy and SciPy
 
-Every major topic moves from physical intuition to equations, then verifies the math with runnable Python code and concrete numerical checks. Next, Chapter 2 puts this approach to work by formulating the observation and noise models for each sensor modality—the measurement functions that any fusion filter or optimizer relies on.
+---
+
+## Summary
+
+Because every single sensor carries limits rooted in its physical principle, sensor fusion requires choosing the right fusion type (complementary, competitive, or cooperative) and coupling level for the problem. Modern pipelines largely combine a learning-based perception frontend with a model-based estimation backend.
+
+Sensor fusion begins by modeling each sensor's measurements mathematically for the estimator. Formulating how major sensors, including cameras, LiDAR, IMU, GNSS, and Radar, convert the physical world into observation equations and measurement errors establishes concrete measurement models (→ Chapter 2).

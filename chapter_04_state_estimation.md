@@ -1,6 +1,8 @@
 # 4장 상태 추정
 
-관측 모델로 센서 측정의 성질을 파악하고 캘리브레이션으로 센서 사이의 기하·시간 어긋남을 바로잡았다면(→ 2장, 3장), 이제 그 데이터를 하나로 엮어 로봇의 위치·자세·속도·바이어스 같은 숨은 상태를 추정할 차례다. 실제 주행 환경에서는 어떤 센서도 참값을 그대로 건네주지 않는다. IMU는 높은 주기로 움직임을 포착하지만 적분할수록 오차가 쌓이고, 카메라나 LiDAR는 기하학적 단서를 주지만 주기가 느리거나 환경에 따라 관측이 끊긴다. 상태 추정(state estimation)은 이처럼 특성과 주기가 다른 불완전한 관측을 운동 모델과 확률적으로 결합해, 가장 그럴듯한 상태와 그 불확실성까지 함께 추적하는 과정이다. Odometry와 다중 센서 융합 시스템은 이 문제를 칼만 필터 계열의 재귀 필터링, 파티클 필터, 또는 factor graph와 IMU 사전적분(preintegration)을 결합한 비선형 최적화로 풀어낸다.
+앞선 단계에서는 관측 모델로 센서 측정을 정식화하고 캘리브레이션으로 센서 간 기하·시간 어긋남을 바로잡았다(→ 2장, 3장). 이제 그 데이터를 하나로 엮어 로봇 위치·자세·속도·바이어스 같은 숨은 상태를 추정한다. 실제 주행 환경에서는 어떤 센서도 참값을 그대로 건네주지 않는다. IMU는 높은 주기로 움직임을 포착하지만 적분할수록 오차가 쌓이고, 카메라나 LiDAR는 기하학적 단서를 주지만 주기가 느리거나 환경에 따라 관측이 끊긴다.
+
+**상태 추정(state estimation)**은 특성과 주기가 다른 불완전한 관측을 운동 모델과 확률적으로 결합해 가장 그럴듯한 상태와 그 불확실성을 함께 추적한다. Odometry와 다중 센서 융합 시스템은 이 문제를 두 갈래로 푼다. 칼만 필터 계열과 파티클 필터 같은 재귀 필터링, 혹은 factor graph에 IMU 사전적분(preintegration)을 결합한 비선형 최적화다.
 
 ---
 
@@ -10,16 +12,16 @@
 
 ### 4.1.1 상태 추정 문제의 정의
 
-확률론적 관점에서 상태 추정은 조건부 확률을 구하는 문제로 정리된다. 즉, 시각 $1$부터 $k$까지 들어온 모든 관측 $\mathbf{z}_{1:k}$와 제어 입력 $\mathbf{u}_{1:k}$를 알고 있을 때, 현재 상태 $\mathbf{x}_k$의 사후 확률(posterior) 분포를 구하고자 한다.
+확률론적 관점에서 상태 추정은 조건부 확률을 구하는 문제로 정리된다. 시각 $1$부터 $k$까지의 모든 관측 $\mathbf{z}_{1:k}$와 제어 입력 $\mathbf{u}_{1:k}$가 주어졌을 때, 현재 상태 $\mathbf{x}_k$의 사후 확률(posterior) 분포를 구하는 것이다.
 
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k})$$
 
-이 식에서 각 변수가 가리키는 대상은 다음과 같다.
+여기서 각 변수는 다음을 나타낸다.
 - $\mathbf{x}_k \in \mathbb{R}^n$: 시각 $k$의 상태 벡터 (위치, 속도, 자세, 바이어스 등)
 - $\mathbf{z}_k \in \mathbb{R}^m$: 시각 $k$의 관측 벡터 (카메라, LiDAR, IMU 등)
 - $\mathbf{u}_k \in \mathbb{R}^l$: 시각 $k$의 제어 입력
 
-시간의 흐름에 따라 이 사후 확률을 계속 추적하려면 두 가지 확률 모델이 뒷받침되어야 한다.
+시간이 흘러도 이 사후 확률을 계속 추적하려면 두 가지 확률 모델이 뒷받침되어야 한다.
 
 **운동 모델(Motion Model, Process Model)**은 제어 입력 $\mathbf{u}_k$가 주어졌을 때 직전 상태 $\mathbf{x}_{k-1}$이 현재 상태 $\mathbf{x}_k$로 어떻게 옮겨가는지를 기술한다.
 
@@ -29,7 +31,7 @@ $$p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k)$$
 
 여기서 프로세스 노이즈 $\mathbf{w}_k$는 단순화한 운동 모델이 실제 물리적 움직임을 온전히 담아내지 못해 생기는 불확실성을 뜻한다.
 
-**관측 모델(Observation Model, Measurement Model)**은 반대로 현재 상태 $\mathbf{x}_k$를 안다고 가정할 때 센서에서 어떤 관측값 $\mathbf{z}_k$가 나올지, 곧 우도(likelihood)를 정의한다.
+**관측 모델(Observation Model, Measurement Model)**은 현재 상태 $\mathbf{x}_k$가 주어졌을 때 어떤 센서 관측 $\mathbf{z}_k$가 나올지, 곧 우도(likelihood)를 정의한다.
 
 $$\mathbf{z}_k = h(\mathbf{x}_k) + \mathbf{v}_k, \quad \mathbf{v}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{R}_k)$$
 
@@ -57,7 +59,7 @@ $$p(\mathbf{z}_k \mid \mathbf{x}_{0:k}, \mathbf{u}_{1:k}, \mathbf{z}_{1:k-1}) = 
 
 $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k}) = \int p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k) \, p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k-1}) \, d\mathbf{x}_{k-1}}$$
 
-이 식이 바로 Chapman-Kolmogorov 방정식이다. 직전 상태 $\mathbf{x}_{k-1}$이 가질 수 있는 모든 값에 대해 상태 전이 확률을 가중 평균한 것으로, 각 항의 역할은 다음과 같다.
+이 식이 바로 Chapman-Kolmogorov 방정식이다. 가능한 모든 직전 상태 $\mathbf{x}_{k-1}$에 걸쳐 상태 전이 확률을 가중 평균하며, 각 항의 역할은 다음과 같다.
 - $p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1})$: 시각 $k-1$의 사후 확률 (이전 단계에서 얻은 믿음)
 - $p(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{u}_k)$: 상태 전이 확률 (운동 모델)
 - 적분 결과: 이전 믿음을 운동 모델로 전파한 현재 시각의 예측 분포
@@ -66,24 +68,24 @@ $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k}) = \int p(\mat
 
 $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k}) = \frac{p(\mathbf{z}_k \mid \mathbf{x}_k) \, p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}, \mathbf{u}_{1:k})}{p(\mathbf{z}_k \mid \mathbf{z}_{1:k-1})}}$$
 
-분자와 분모의 각 요소는 다음을 뜻한다.
+우변의 각 항은 다음 역할을 한다.
 - 분자의 $p(\mathbf{z}_k \mid \mathbf{x}_k)$: 관측 모델이 주는 likelihood
 - 분자의 $p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1})$: 예측 단계에서 구한 prior
 - 분모의 $p(\mathbf{z}_k \mid \mathbf{z}_{1:k-1}) = \int p(\mathbf{z}_k \mid \mathbf{x}_k) p(\mathbf{x}_k \mid \mathbf{z}_{1:k-1}) d\mathbf{x}_k$: 전체 적분값이 1이 되도록 맞추는 정규화 상수 (evidence)
 
-직관적으로 보면, 예측 단계가 "지금까지 정보로 보아 로봇이 대략 이 부근으로 움직였을 것"이라며 후보 영역을 펼치는 과정이라면, 갱신 단계는 "방금 들어온 센서 측정과 잘 맞아떨어지는 후보만 남기자"며 믿음을 다시 다듬는 과정이다.
+예측 단계는 "지금까지 정보로 보아 로봇이 이 부근에 있을 것"이라며 후보 영역을 넓힌다. 반대로 갱신 단계는 "방금 들어온 센서 측정과 맞는 후보만 남기자"며 믿음을 좁힌다.
 
 ### 4.1.4 왜 Closed-Form이 안 되는가
 
-이론적으로는 위의 예측과 갱신 두 방정식만으로 상태 추정 문제가 완결되지만, 실제 로봇 시스템에서 Chapman-Kolmogorov 적분 $\int p(\mathbf{x}_k \mid \mathbf{x}_{k-1}) p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}) d\mathbf{x}_{k-1}$이 닫힌 식(closed-form)으로 풀리는 일은 거의 없다. 현실의 문제가 막히는 지점은 크게 세 가지다.
+이론적으로는 예측과 갱신 두 방정식만으로 상태 추정 문제가 완결된다. 하지만 실제 로봇 시스템에서 Chapman-Kolmogorov 적분 $\int p(\mathbf{x}_k \mid \mathbf{x}_{k-1}) p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}) d\mathbf{x}_{k-1}$이 닫힌 식(closed-form)으로 풀리는 일은 드물다. 현실의 문제가 막히는 지점은 크게 세 가지다.
 
-1. **비선형 운동·관측 모델**: $f(\cdot)$이나 $h(\cdot)$이 비선형이면 처음에 가우시안 분포에서 출발하더라도 변환을 거친 뒤에는 더 이상 가우시안 형태를 유지하지 못하고, 깔끔한 수식 하나로 적기 어려운 모양으로 찌그러진다.
+1. **비선형 운동·관측 모델**: $f(\cdot)$이나 $h(\cdot)$이 비선형이면 가우시안 분포에서 출발해도 변환 뒤에는 가우시안 형태가 깨진다. 결국 깔끔한 수식 하나로 적기 어려운 모양으로 찌그러진다.
 
-2. **고차원 상태 공간**: 해석적 적분 대신 상태 공간을 격자로 쪼개 수치 적분을 시도하면, 격자점의 수와 계산량이 상태 차원에 따라 지수적으로 불어난다(차원의 저주).
+2. **고차원 상태 공간**: 해석적 적분 대신 상태 공간을 격자로 쪼개 수치 적분을 시도하면, 차원이 늘어날수록 격자점 수와 계산량이 지수적으로 불어난다(차원의 저주).
 
 3. **다봉(multimodal) 분포**: 가능한 위치 후보가 여러 군데로 갈리면 사후 분포 역시 봉우리가 여럿 솟은 복잡한 형태를 띤다. 생김새가 똑같은 복도가 여러 개 놓인 건물에서 로봇이 초기 위치를 찾는 상황(global localization)이 이에 해당한다.
 
-이 때문에 실전 상태 추정기는 확률 분포나 비선형 모델을 저마다의 방식으로 근사(approximation)한다. 어떤 가정을 두고 어떻게 근사하는지에 따라 아래 표처럼 서로 다른 필터 계열로 갈라진다.
+이 때문에 실전 상태 추정기는 확률 분포나 비선형 모델을 저마다의 방식으로 근사(approximation)한다. 가정과 근사 방식에 따라 아래 표처럼 서로 다른 필터 계열로 갈라진다.
 
 | 근사 방법 | 필터 | 분포 표현 | 적용 조건 |
 |----------|------|---------|----------|
@@ -93,17 +95,17 @@ $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k}) = \frac{p(\math
 | 샘플 기반 | Particle Filter | $\{(\mathbf{x}^{(i)}, w^{(i)})\}_{i=1}^N$ | 강한 비선형, 다봉 |
 | 반복 선형화 | IEKF | $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$ | 강한 비선형 |
 
-가장 먼저 살펴볼 것은 이 근사 방법들 가운데 선형-가우시안 가정에서 정확한 닫힌 해를 내놓는 Kalman Filter와, 이를 비선형·회전 시스템으로 넓힌 변형들이다.
+이 근사 방법들 가운데 선형-가우시안 가정에서 정확한 닫힌 해를 내놓는 모델이 Kalman Filter이며, 비선형성과 회전 상태를 다루기 위해 여러 변형이 여기서 갈라져 나왔다.
 
 ---
 
 ## 4.2 Kalman Filter 계열
 
-상태 공간이 연속이고 분포를 하나의 가우시안 $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$로 근사할 수 있다면, 방대한 적분 대신 평균 벡터와 공분산 행렬을 갱신하는 행렬 연산만으로 Bayesian filter를 굴릴 수 있다. 이 절에서는 선형 시스템에서 정확한 해를 내놓는 기본 Kalman Filter에서 출발해, 비선형성과 3D 회전을 다루기 위해 갈라져 나온 EKF, ESKF, UKF, IEKF를 차례로 살펴본다.
+상태 공간이 연속이고 분포를 단일 가우시안 $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$로 근사할 수 있다면 Bayesian filter가 한결 가벼워진다. 방대한 적분 대신 평균 벡터와 공분산 행렬을 갱신하는 행렬 연산만으로 구현할 수 있기 때문이다. 선형 시스템에서 정확한 해를 내놓는 기본 Kalman Filter를 바탕으로, 비선형성과 3D 회전을 다루기 위해 EKF, ESKF, UKF, IEKF가 개발되었다.
 
 ### 4.2.1 Kalman Filter: 유도와 최적성
 
-운동 모델과 관측 모델이 모두 선형이고, 프로세스 노이즈·관측 노이즈·초기 상태 분포가 전부 가우시안이라면 Bayesian filter의 적분은 근사 없이 닫힌 식으로 풀린다. 그 정확한 해가 바로 Kalman Filter(KF)다. Rudolf Kalman이 1960년 논문 ["A New Approach to Linear Filtering and Prediction Problems"](https://doi.org/10.1115/1.3662552)에서 이 정식화를 발표한 뒤, NASA Ames의 Stanley Schmidt 팀이 이를 Apollo 우주선의 궤도 추정에 적용하면서 KF는 실제 항법 시스템의 핵심 도구로 자리 잡았다.
+운동 모델과 관측 모델이 모두 선형이고, 프로세스 노이즈·관측 노이즈·초기 상태 분포가 전부 가우시안이라면 Bayesian filter의 적분은 근사 없이 닫힌 식으로 풀린다. 그 정확한 해가 바로 Kalman Filter(KF)다. Rudolf Kalman은 1960년 논문 ["A New Approach to Linear Filtering and Prediction Problems"](https://doi.org/10.1115/1.3662552)에서 이 정식화를 발표했다. 이어 NASA Ames의 Stanley Schmidt 팀이 이를 Apollo 우주선 궤도 추정에 적용하면서 KF는 실제 항법 시스템의 핵심 도구로 자리 잡았다.
 
 #### 선형 시스템 모델
 
@@ -112,7 +114,7 @@ $$\boxed{p(\mathbf{x}_k \mid \mathbf{z}_{1:k}, \mathbf{u}_{1:k}) = \frac{p(\math
 $$\mathbf{x}_k = \mathbf{F}_k \mathbf{x}_{k-1} + \mathbf{B}_k \mathbf{u}_k + \mathbf{w}_k, \quad \mathbf{w}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{Q}_k)$$
 $$\mathbf{z}_k = \mathbf{H}_k \mathbf{x}_k + \mathbf{v}_k, \quad \mathbf{v}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{R}_k)$$
 
-각 행렬과 벡터의 역할은 다음과 같다.
+여기서 각 행렬은 다음을 뜻한다.
 - $\mathbf{F}_k \in \mathbb{R}^{n \times n}$: 상태 전이 행렬 (state transition matrix)
 - $\mathbf{B}_k \in \mathbb{R}^{n \times l}$: 제어 입력 행렬
 - $\mathbf{H}_k \in \mathbb{R}^{m \times n}$: 관측 행렬
@@ -127,9 +129,9 @@ Kalman Filter는 평균 제곱 오차 최소(Minimum Mean Square Error, MMSE) �
 
 $$\hat{\mathbf{x}}_k = \arg\min_{\hat{\mathbf{x}}} \mathbb{E}[\|\mathbf{x}_k - \hat{\mathbf{x}}\|^2 \mid \mathbf{z}_{1:k}]$$
 
-이 목적 함수를 최소화하는 추정량은 수학적으로 조건부 기댓값 $\hat{\mathbf{x}}_k = \mathbb{E}[\mathbf{x}_k \mid \mathbf{z}_{1:k}]$과 같으며, 선형-가우시안 시스템에서는 이 조건부 기댓값이 곧바로 Kalman Filter의 상태 갱신식으로 귀결된다.
+이 목적 함수를 최소화하는 추정량은 수학적으로 조건부 기댓값 $\hat{\mathbf{x}}_k = \mathbb{E}[\mathbf{x}_k \mid \mathbf{z}_{1:k}]$과 같다. 선형-가우시안 시스템에서는 이 조건부 기댓값이 곧바로 Kalman Filter 상태 갱신식으로 귀결된다.
 
-**Bayesian 관점의 유도**: 시각 $k-1$까지의 관측을 반영한 사후 분포가 가우시안이라고 놓고 예측과 갱신 두 단계를 따라가 보자.
+**Bayesian 관점의 유도**: 시각 $k-1$까지의 관측을 반영한 사후 분포가 가우시안이라 놓으면, 예측과 갱신 두 단계는 다음과 같이 전개된다.
 
 $$p(\mathbf{x}_{k-1} \mid \mathbf{z}_{1:k-1}) = \mathcal{N}(\hat{\mathbf{x}}_{k-1|k-1}, \mathbf{P}_{k-1|k-1})$$
 
@@ -156,7 +158,7 @@ $$\begin{bmatrix} \mathbf{x}_k \\ \mathbf{z}_k \end{bmatrix} \sim \mathcal{N}\le
 
 여기서 우하단 블록 $\mathbf{S}_k = \mathbf{H}_k \mathbf{P}_{k|k-1} \mathbf{H}_k^\top + \mathbf{R}_k \in \mathbb{R}^{m \times m}$은 예측된 관측과 실제 관측 사이의 불확실성을 합친 혁신 공분산(innovation covariance)이다.
 
-다변량 가우시안의 성질에 따라 결합 분포가 가우시안이면 조건부 분포 $p(\mathbf{x}_k \mid \mathbf{z}_k)$도 닫힌 식의 가우시안으로 떨어진다. 조건부 평균은 사전 평균 $\hat{\mathbf{x}}_{k|k-1}$에, 관측 오차와 상태 사이의 상관도만큼 보정량을 더한 형태가 된다.
+결합 분포가 가우시안이면 다변량 가우시안 성질상 조건부 분포 $p(\mathbf{x}_k \mid \mathbf{z}_k)$도 닫힌 식의 가우시안이 된다. 조건부 평균은 사전 평균 $\hat{\mathbf{x}}_{k|k-1}$에, 관측 오차와 상태 사이의 상관도만큼 보정량을 더한 형태가 된다.
 
 $$\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{P}_{k|k-1} \mathbf{H}_k^\top \mathbf{S}_k^{-1} (\mathbf{z}_k - \mathbf{H}_k \hat{\mathbf{x}}_{k|k-1})$$
 
@@ -180,7 +182,7 @@ $$\boxed{\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}_k \tilde
 
 $$\boxed{\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1}}$$
 
-수치 구현에서는 공분산 갱신식을 단순 형태 대신 Joseph form $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1} (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)^\top + \mathbf{K}_k \mathbf{R}_k \mathbf{K}_k^\top$으로 쓰는 편이 안전하다. 대칭 양의 준정부호 행렬 둘을 더하는 구조 덕분에, $\mathbf{P}_{k|k-1}$과 $\mathbf{R}_k$가 양의 준정부호인 한 수치 오차로 공분산에 음의 고윳값이 생기는 일이 크게 줄어든다. 물론 부동소수점 반올림이 오래 쌓이면 미세한 비대칭이 남을 수 있으므로, 실무 코드에서는 공분산을 주기적으로 대칭화하거나 $LDL^\top$ 분해 같은 제곱근·분해 형태를 함께 활용한다.
+수치 구현에서는 단순 형태 대신 Joseph form $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_{k|k-1} (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)^\top + \mathbf{K}_k \mathbf{R}_k \mathbf{K}_k^\top$으로 쓰는 편이 안전하다. 대칭 양의 준정부호 행렬 둘을 더하는 구조라, $\mathbf{P}_{k|k-1}$과 $\mathbf{R}_k$가 양의 준정부호인 한 수치 오차로 음의 고윳값이 생기는 일이 크게 줄어든다. 부동소수점 반올림이 오래 쌓여 미세한 비대칭이 남을 때는 공분산을 주기적으로 대칭화하거나 $LDL^\top$ 분해 같은 제곱근·분해 형태를 함께 쓴다.
 
 #### KF 최적성 정리
 
@@ -189,7 +191,7 @@ $$\boxed{\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k) \mathbf{P}_
 2. **MAP (Maximum A Posteriori) 추정량**: 가우시안 분포에서는 평균과 최빈값이 일치하므로 MAP 추정과 MMSE 추정이 같아진다.
 3. **BLUE (Best Linear Unbiased Estimator)**: 노이즈가 가우시안이 아니더라도 평균·공분산만 맞으면 모든 선형 비편향 추정량 가운데 최소 분산을 달성한다.
 
-이처럼 Kalman은 1960년 원논문에서 기존 Wiener 필터의 주파수 영역 해법을 상태 공간(state-space) 시간 영역으로 옮겨 오면서, 시변(time-varying) 시스템과 다변량 시스템까지 일관되게 다룰 수 있는 길을 열었다.
+Kalman은 1960년 원논문에서 기존 Wiener 필터의 주파수 영역 해법을 상태 공간(state-space) 시간 영역으로 옮겨 왔다. 이 전환 덕분에 시변(time-varying) 시스템과 다변량 시스템까지 일관되게 다룰 수 있는 길이 열렸다.
 
 #### Python 구현
 
@@ -364,7 +366,7 @@ EKF는 계산량이 적고 구현이 직관적이지만, 세 가지 구조적 �
 
 3. **단봉(unimodal) 가정**: 분포를 단일 가우시안으로만 표현하므로 여러 위치 후보가 공존하는 다봉 사후 분포를 다루려면 가우시안 혼합이나 입자 기반 표현이 필요하다.
 
-특히 3차원 공간에서 로봇의 자세(rotation)를 함께 추정하려 들면, EKF의 기본 덧셈 갱신 $\hat{\mathbf{x}} + \mathbf{K}\tilde{\mathbf{y}}$가 회전의 기하적 제약과 정면으로 충돌한다. 이 문제를 우회하려고 상태를 명목 궤적과 작은 오차로 나누어 다루는 방식이 다음 절의 ESKF다.
+특히 3차원 공간에서 로봇 자세(rotation)를 함께 추정하려 들면 문제가 커진다. EKF의 기본 덧셈 갱신 $\hat{\mathbf{x}} + \mathbf{K}\tilde{\mathbf{y}}$가 회전의 기하적 제약과 정면으로 충돌하기 때문이다. 이 문제를 우회하려고 상태를 명목 궤적과 작은 오차로 나누어 다루는 방식이 다음 절의 ESKF다.
 
 ### 4.2.3 Error-State Kalman Filter (ESKF)
 
@@ -372,25 +374,25 @@ EKF는 계산량이 적고 구현이 직관적이지만, 세 가지 구조적 �
 
 #### 왜 EKF 대신 ESKF를 쓰는가
 
-3D 자세(orientation)가 포함된 상태를 일반 EKF에 그대로 넣고 돌리면 세 가지 난점에 부딪힌다.
+3D 자세(orientation)가 포함된 상태를 일반 EKF 대신 ESKF로 다루는 데에는 세 가지 이유가 있다.
 
-**문제 1: 회전의 비유클리드 특성**
+**1. 회전의 비유클리드 특성**
 
-3차원 회전은 평평한 벡터 공간 $\mathbb{R}^n$이 아니라 곡면 매니폴드인 $SO(3)$ 위에 놓인다. 자세를 단위 쿼터니언 $\mathbf{q} \in \mathbb{H}$로 적으면 $\|\mathbf{q}\| = 1$ 제약이 따르고, 회전 행렬 $\mathbf{R} \in SO(3)$로 적으면 $\mathbf{R}^\top \mathbf{R} = \mathbf{I}$와 $\det(\mathbf{R}) = 1$ 제약을 지켜야 한다.
+3차원 회전은 평평한 벡터 공간 $\mathbb{R}^n$ 대신 곡면 매니폴드인 $SO(3)$ 위에 놓인다. 자세를 단위 쿼터니언 $\mathbf{q} \in \mathbb{H}$로 적으면 $\|\mathbf{q}\| = 1$ 제약이 따르고, 회전 행렬 $\mathbf{R} \in SO(3)$로 적으면 $\mathbf{R}^\top \mathbf{R} = \mathbf{I}$와 $\det(\mathbf{R}) = 1$ 제약을 지켜야 한다.
 
-문제는 기본 EKF의 갱신식 $\hat{\mathbf{x}} \leftarrow \hat{\mathbf{x}} + \mathbf{K} \tilde{\mathbf{y}}$에 쓰이는 "+"가 일반 유클리드 덧셈이라는 점이다. 쿼터니언 네 성분에 보정 벡터를 그대로 더하면 노름이 1에서 벗어나 회전으로서의 성질이 깨진다. 그렇다고 갱신 뒤에 값만 억지로 다시 정규화하면, 공분산 행렬에는 여전히 제약 방향(반지름 방향)의 불확실성이 잉여 성분으로 남아 통계적 일관성이 어긋난다. 쿼터니언을 상태 벡터에 직접 두고 EKF를 설계하려면 정규화와 함께 공분산 투영까지 따로 처리해야 하는 번거로움이 따른다.
+문제는 기본 EKF의 갱신식 $\hat{\mathbf{x}} \leftarrow \hat{\mathbf{x}} + \mathbf{K} \tilde{\mathbf{y}}$에 쓰이는 "+"가 일반 유클리드 덧셈이라는 데 있다. 쿼터니언 네 성분에 보정 벡터를 그대로 더하면 노름이 1에서 벗어나 회전으로서의 성질이 깨지고 만다. 그렇다고 갱신 뒤에 값만 억지로 다시 정규화하더라도, 공분산 행렬에는 여전히 반지름 제약 방향의 불확실성이 잉여 성분으로 남아 통계적 일관성이 어긋난다. 쿼터니언을 상태 벡터에 직접 두고 EKF를 설계하려면 정규화와 공분산 투영까지 따로 처리해야 해 번거롭다.
 
-**문제 2: 오차 상태를 0 근처에 묶어 두기**
+**2. 오차 상태를 0 근처에 묶어 두기**
 
-ESKF는 추정할 대상을 전체 상태가 아니라 명목 상태와 참 상태 사이의 작은 차이, 곧 오차 상태(error state) $\delta\mathbf{x} = \mathbf{x} \boxminus \hat{\mathbf{x}}$로 바꾼다. 관측 갱신이 끝날 때마다 추정한 오차를 명목 상태에 더한 뒤 오차 상태는 0으로 되돌린다. 명목 궤적이 실제 움직임과 크게 어긋나지 않는 한 오차는 늘 0 근처의 작은 값으로 유지되므로, 0 근방의 접선 공간에서 선형화해도 1차 근사가 잘 들어맞는다. 물론 오차 상태를 0으로 리셋한다고 해서 이미 틀어진 명목 궤적이 저절로 참값에 붙는 것은 아니므로, 초기화와 관측 가능성, 모델 오차는 별도로 점검해야 한다.
+ESKF는 전체 상태 대신 명목 상태와 참 상태 사이의 작은 차이, 곧 오차 상태(error state) $\delta\mathbf{x} = \mathbf{x} \boxminus \hat{\mathbf{x}}$를 추정한다. 관측 갱신이 끝날 때마다 추정한 오차를 명목 상태에 더한 뒤 오차 상태는 0으로 되돌린다. 명목 궤적이 실제 움직임과 크게 어긋나지 않는 한 오차는 늘 0 근처의 작은 값으로 유지되므로, 0 근방의 접선 공간에서 선형화해도 1차 근사가 잘 들어맞는다. 물론 오차 상태를 0으로 리셋한다고 해서 이미 틀어진 명목 궤적이 저절로 참값에 붙는 것은 아니므로, 초기화와 관측 가능성, 모델 오차는 별도로 점검해야 한다.
 
-**문제 3: 명목 상태와 오차 상태의 서로 다른 동역학**
+**3. 명목 상태와 오차 상태의 서로 다른 동역학**
 
 명목 상태는 로봇이 빠르게 회전하고 가속할 때의 큰 움직임을 고주파 IMU 적분으로 떠맡고, 오차 상태는 그 주변을 맴도는 비교적 완만한 오차 성분만 추적한다. 덕분에 평소에는 IMU만으로 명목 상태를 촘촘히 적분하다가, 그보다 낮은 주기로 카메라나 LiDAR 관측이 들어올 때 오차 상태를 갱신해 전체 추정을 바로잡는다. 이처럼 다중 주기(multi-rate) 융합 구조가 깔끔하게 맞아떨어진다.
 
 #### ESKF 구조
 
-이 아이디어에 따라 ESKF는 전체 상태를 성격이 다른 두 부분으로 나누어 관리한다.
+이 원리를 바탕으로 ESKF는 전체 상태를 성격이 다른 두 부분으로 나누어 관리한다.
 
 1. **명목 상태(Nominal State)** $\hat{\mathbf{x}}$: 노이즈 항을 뺀 결정론적 비선형 운동 모델로 IMU 측정을 그대로 적분해 구하는 상태다. 불확실성은 여기 담지 않고 오차 상태 쪽에 맡긴다.
 2. **오차 상태(Error State)** $\delta\mathbf{x}$: 명목 상태와 실제 상태 사이의 작은 차이로, 칼만 필터가 평균과 공분산을 추적하는 대상이다. 명목 상태가 참값 부근을 따라가는 동안에는 접선 공간의 선형 근사가 유효하다. 오차를 명목 상태에 주입한 직후에는 reset Jacobian을 곱해 오차 공분산의 기준 좌표를 새 명목 상태에 맞게 옮겨 준다.
@@ -439,7 +441,7 @@ $$\hat{\mathbf{b}}_{g,k+1} = \hat{\mathbf{b}}_{g,k}$$
 
 **2단계: 오차 상태 전파 (prediction)**
 
-다음으로 명목 상태에서 벗어난 오차가 시간에 따라 어떻게 자라는지 나타내는 연속 시간 동역학을 세운다. 실제 IMU 측정 모델 $\tilde{\boldsymbol{\omega}} = \boldsymbol{\omega} + \mathbf{b}_g + \mathbf{n}_g$와 $\tilde{\mathbf{a}} = \mathbf{R}^\top(\mathbf{a}_W - \mathbf{g}) + \mathbf{b}_a + \mathbf{n}_a$를 참 상태 방정식에 대입한 뒤 명목 상태 방정식을 빼고 2차 이상의 미소항을 버리면 다음 선형 미분방정식을 얻는다.
+다음으로 명목 상태에서 벗어난 오차의 연속 시간 동역학을 세운다. 먼저 실제 IMU 측정 모델 $\tilde{\boldsymbol{\omega}} = \boldsymbol{\omega} + \mathbf{b}_g + \mathbf{n}_g$와 $\tilde{\mathbf{a}} = \mathbf{R}^\top(\mathbf{a}_W - \mathbf{g}) + \mathbf{b}_a + \mathbf{n}_a$를 참 상태 방정식에 대입한다. 그런 다음 명목 상태 방정식을 빼고 2차 이상의 미소항을 버리면 다음 선형 미분방정식을 얻는다.
 
 $$\delta\dot{\boldsymbol{\theta}} = -[\tilde{\boldsymbol{\omega}} - \hat{\mathbf{b}}_g]_\times \delta\boldsymbol{\theta} - \delta\mathbf{b}_g - \mathbf{n}_g$$
 $$\delta\dot{\mathbf{v}} = -\hat{\mathbf{R}}[\tilde{\mathbf{a}} - \hat{\mathbf{b}}_a]_\times \delta\boldsymbol{\theta} - \hat{\mathbf{R}} \delta\mathbf{b}_a - \hat{\mathbf{R}} \mathbf{n}_a$$
@@ -463,19 +465,19 @@ $$\mathbf{F}_c = \begin{bmatrix}
 \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3 & \mathbf{0}_3
 \end{bmatrix} \in \mathbb{R}^{15 \times 15}$$
 
-이 연속 시간 모델을 샘플링 간격 $\Delta t$로 1차 근사 이산화($\mathbf{F}_d \approx \mathbf{I} + \mathbf{F}_c \Delta t$)하면, 오차 공분산의 전파는 표준 칼만 예측과 같은 꼴로 계산된다. (앞선 갱신 직후 오차 상태 평균이 0으로 리셋되므로 평균은 전파하지 않아도 계속 0으로 유지된다.)
+이 연속 시간 모델을 샘플링 간격 $\Delta t$로 1차 근사 이산화($\mathbf{F}_d \approx \mathbf{I} + \mathbf{F}_c \Delta t$)하면, 오차 공분산의 전파는 표준 칼만 예측과 같은 꼴로 계산된다. 앞선 갱신 직후 오차 상태 평균을 0으로 리셋하므로 평균은 전파하지 않아도 계속 0에 머문다.
 
 $$\mathbf{P}_{k+1|k} = \mathbf{F}_d \mathbf{P}_{k|k} \mathbf{F}_d^\top + \mathbf{G}_d \mathbf{Q}_d \mathbf{G}_d^\top$$
 
 **3단계: 관측 갱신**
 
-카메라나 LiDAR 관측 $\mathbf{z}$가 들어오면, 먼저 관측 모델 $\mathbf{z} = h(\mathbf{x}_{\text{true}})$를 현재 명목 상태 $\hat{\mathbf{x}}$ 근방에서 오차 상태 $\delta\mathbf{x}$에 대해 선형화한다.
+카메라나 LiDAR 관측 $\mathbf{z}$가 들어오면, 먼저 관측 모델 $\mathbf{z} = h(\mathbf{x}_{\text{true}})$를 현재 명목 상태 $\hat{\mathbf{x}}$ 근방의 오차 상태 $\delta\mathbf{x}$ 기준으로 선형화한다.
 
 $$\mathbf{z} - h(\hat{\mathbf{x}}) \approx \mathbf{H} \delta\mathbf{x} + \mathbf{v}$$
 
 $$\mathbf{H} = \frac{\partial h}{\partial \delta\mathbf{x}}\bigg|_{\hat{\mathbf{x}}} \in \mathbb{R}^{m \times 15}$$
 
-이 자코비안 $\mathbf{H}$는 연쇄 법칙을 써서 두 부분으로 쪼개 구하면 편리하다. 앞쪽 항은 일반 센서 관측 모델의 유클리드 미분이고, 뒤쪽 항은 15차원 접선 공간 오차가 16차원 명목 상태에 미치는 미분이다.
+이 자코비안 $\mathbf{H}$는 연쇄 법칙을 써서 두 부분으로 쪼개 구하면 편리하다. 앞쪽 항은 일반 센서 관측 모델의 유클리드 미분이고, 뒤쪽 항은 16차원 전체 상태를 15차원 접선 공간 오차로 미분한 항이다.
 
 $$\mathbf{H} = \frac{\partial h}{\partial \mathbf{x}_{\text{true}}} \cdot \frac{\partial \mathbf{x}_{\text{true}}}{\partial \delta\mathbf{x}}\bigg|_{\delta\mathbf{x}=\mathbf{0}}$$
 
@@ -504,7 +506,7 @@ $$\mathbf{P} \leftarrow \mathbf{G} \mathbf{P} \mathbf{G}^\top$$
 
 ### 4.2.4 Unscented Kalman Filter (UKF)
 
-UKF(Unscented Kalman Filter)는 비선형 함수를 자코비안으로 잘라 근사하는 대신, 함수 자체는 손대지 않은 채 확률 분포에서 소수의 대표점(sigma point)을 뽑아 그 함수에 그대로 통과시키는 필터다. Julier와 Uhlmann은 임의의 비선형 함수 전체를 근사하기보다 확률 분포의 평균과 공분산을 근사하는 편이 훨씬 쉽다는 통찰을 바탕으로 이 기법을 제안했다.
+UKF(Unscented Kalman Filter)는 비선형 함수를 자코비안으로 잘라 근사하지 않는다. 대신 함수 자체는 손대지 않은 채 확률 분포에서 소수의 대표점(sigma point)을 뽑아 그대로 통과시킨다. Julier와 Uhlmann은 임의의 비선형 함수 전체를 근사하기보다 확률 분포의 평균과 공분산을 근사하는 편이 훨씬 쉽다는 통찰에서 이 기법을 제안했다.
 
 #### Unscented Transform
 
@@ -514,8 +516,8 @@ $$\boldsymbol{\chi}_0 = \hat{\mathbf{x}}, \quad w_0 = \frac{\lambda}{n + \lambda
 $$\boldsymbol{\chi}_i = \hat{\mathbf{x}} + \left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i, \quad w_i = \frac{1}{2(n+\lambda)}, \quad i = 1, \ldots, n$$
 $$\boldsymbol{\chi}_{n+i} = \hat{\mathbf{x}} - \left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i, \quad w_{n+i} = \frac{1}{2(n+\lambda)}, \quad i = 1, \ldots, n$$
 
-각 기호가 뜻하는 바는 다음과 같다.
-- $\lambda = \alpha^2(n + \kappa) - n$: 스케일링 파라미터 ($\alpha$는 중심 주변으로 sigma point가 퍼지는 정도를 조절하고, $\kappa$는 보조 파라미터로 보통 $\kappa = 0$이나 $3-n$을 쓴다)
+각 기호의 의미는 다음과 같다.
+- $\lambda = \alpha^2(n + \kappa) - n$: 스케일링 파라미터. $\alpha$는 중심 주변으로 sigma point가 퍼지는 정도를 조절하며, $\kappa$는 보조 파라미터로 보통 $0$이나 $3-n$을 쓴다.
 - $\left(\sqrt{(n+\lambda)\mathbf{P}}\right)_i$: 행렬 $(n+\lambda)\mathbf{P}$를 Cholesky 분해해 얻은 제곱근 행렬의 $i$번째 열
 
 생성한 sigma point를 하나씩 비선형 함수 $f$에 그대로 통과시킨 뒤,
@@ -527,7 +529,7 @@ $$\boldsymbol{\gamma}_i = f(\boldsymbol{\chi}_i)$$
 $$\hat{\mathbf{y}} = \sum_{i=0}^{2n} w_i^{(m)} \boldsymbol{\gamma}_i$$
 $$\mathbf{P}_y = \sum_{i=0}^{2n} w_i^{(c)} (\boldsymbol{\gamma}_i - \hat{\mathbf{y}})(\boldsymbol{\gamma}_i - \hat{\mathbf{y}})^\top$$
 
-여기서 $w_i^{(m)}$과 $w_i^{(c)}$는 각각 평균과 공분산 복원에 쓰는 가중치로, $i \geq 1$에서는 두 값이 같고 중심점만 $w_0^{(c)} = w_0^{(m)} + (1 - \alpha^2 + \beta)$처럼 달라진다($\beta = 2$가 가우시안 분포에서 최적값이다).
+여기서 $w_i^{(m)}$과 $w_i^{(c)}$는 각각 평균과 공분산 복원에 쓰는 가중치다. $i \geq 1$에서는 두 값이 같고 중심점만 $w_0^{(c)} = w_0^{(m)} + (1 - \alpha^2 + \beta)$처럼 달라지며, 가우시안 분포에서는 $\beta = 2$가 최적값이다.
 
 #### UKF 알고리즘
 
@@ -552,7 +554,7 @@ $$\mathbf{P}_y = \sum_{i=0}^{2n} w_i^{(c)} (\boldsymbol{\gamma}_i - \hat{\mathbf
 
 **장점**:
 - 해석적 자코비안을 구할 필요가 없다. 렌즈 왜곡 모델이 얽힌 카메라 투영처럼 편미분이 까다로운 관측 모델에서도 함수를 그대로 호출하기만 하면 된다.
-- 함수에 직접 통과시킨 sigma point의 퍼짐을 포착하므로, 1차 접평면만 보는 EKF보다 비선형 함수의 곡률 효과를 더 잘 반영한다. 다만 실제 정확도 차수는 입력 분포와 함수의 성질, sigma point 파라미터 설정에 따라 달라진다.
+- 함수에 직접 통과시킨 sigma point의 퍼짐을 포착하므로, 1차 접평면만 보는 EKF보다 비선형 함수의 곡률 효과를 더 잘 반영한다. 다만 실제 정확도 차수는 입력 분포와 함수의 성질, 그리고 sigma point 파라미터 설정이 좌우한다.
 
 **단점**:
 - 매 스텝 $2n+1$개의 sigma point를 전부 비선형 함수에 통과시켜야 하므로, 상태 차원 $n$이 커질수록 연산량이 빠르게 늘어난다.
@@ -563,11 +565,11 @@ $$\mathbf{P}_y = \sum_{i=0}^{2n} w_i^{(c)} (\boldsymbol{\gamma}_i - \hat{\mathbf
 
 ### 4.2.5 Iterated Extended Kalman Filter (IEKF)
 
-IEKF(Iterated Extended Kalman Filter)는 EKF의 갱신 단계를 한 번의 선형화로 끝내지 않고, 갱신된 추정치 위에서 다시 선형화하기를 수렴할 때까지 되풀이해 비선형 관측 모델의 정확도를 끌어올리는 필터다.
+IEKF(Iterated Extended Kalman Filter)는 EKF 갱신을 한 번의 선형화로 끝내지 않는다. 갱신된 추정치 위에서 다시 선형화하기를 수렴할 때까지 되풀이해 비선형 관측 모델의 정확도를 끌어올린다.
 
-#### 동기: EKF 갱신의 선형화 오차
+#### EKF 갱신의 선형화 오차
 
-표준 EKF는 관측 자코비안 $\mathbf{H}_k$를 예측 추정치 $\hat{\mathbf{x}}_{k|k-1}$ 자리에서 계산한다. 그런데 새 관측의 정보가 강해서 갱신 후 추정치 $\hat{\mathbf{x}}_{k|k}$가 예측 $\hat{\mathbf{x}}_{k|k-1}$에서 꽤 멀리 이동한다면, 결국 자코비안을 엉뚱한 자리에서 구해 갱신한 셈이 된다. IEKF는 방금 얻은 갱신 추정치로 선형화 기준점을 옮겨 자코비안과 칼만 이득을 다시 계산하는 반복 루프를 돈다.
+표준 EKF는 관측 자코비안 $\mathbf{H}_k$를 예측 추정치 $\hat{\mathbf{x}}_{k|k-1}$ 자리에서 계산한다. 그런데 새 관측의 정보가 강해서 갱신 후 추정치 $\hat{\mathbf{x}}_{k|k}$가 예측 $\hat{\mathbf{x}}_{k|k-1}$에서 크게 벗어난다면, 실제 사후 추정치와 동떨어진 위치에서 구한 자코비안으로 상태를 갱신한다. IEKF는 방금 얻은 갱신 추정치로 선형화 기준점을 옮겨 자코비안과 칼만 이득을 다시 계산하는 반복 루프를 돈다.
 
 #### IEKF 알고리즘
 
@@ -581,37 +583,37 @@ $$\mathbf{K}^{(j)} = \mathbf{P}_{k|k-1} \mathbf{H}^{(j)\top} (\mathbf{H}^{(j)} \
 
 $$\hat{\mathbf{x}}^{(j+1)} = \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}^{(j)} \left[\mathbf{z}_k - h(\hat{\mathbf{x}}^{(j)}) - \mathbf{H}^{(j)}(\hat{\mathbf{x}}_{k|k-1} - \hat{\mathbf{x}}^{(j)})\right]$$
 
-여기서 대괄호 안의 추가 항 $-\mathbf{H}^{(j)}(\hat{\mathbf{x}}_{k|k-1} - \hat{\mathbf{x}}^{(j)})$는 사전 평균 $\hat{\mathbf{x}}_{k|k-1}$에 대한 MAP 비용과 관측 잔차의 균형을 올바른 기준점에서 맞추기 위한 보정이다. 수렴한 뒤에는 마지막 반복 결과를 상태와 공분산에 반영한다($\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}^{(j+1)}$, $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}^{(j)} \mathbf{H}^{(j)}) \mathbf{P}_{k|k-1}$).
+여기서 대괄호 안의 추가 항 $-\mathbf{H}^{(j)}(\hat{\mathbf{x}}_{k|k-1} - \hat{\mathbf{x}}^{(j)})$는 사전 평균 $\hat{\mathbf{x}}_{k|k-1}$에 대한 MAP 비용과 관측 잔차의 균형을 올바른 기준점에서 맞추기 위한 보정이다. 수렴한 뒤에는 마지막 반복 결과로 $\hat{\mathbf{x}}_{k|k} = \hat{\mathbf{x}}^{(j+1)}$과 $\mathbf{P}_{k|k} = (\mathbf{I} - \mathbf{K}^{(j)} \mathbf{H}^{(j)}) \mathbf{P}_{k|k-1}$을 확정한다.
 
-수학적으로 보면 IEKF의 반복 갱신은 단일 시점의 관측 갱신 문제를 Gauss-Newton 최적화로 푸는 것과 동치다(Bell & Cathey, 1993). 뒤에서 다룰 §4.5의 factor graph 최적화는 이 같은 Gauss-Newton 원리를 한 시점이 아니라 전체 궤적으로 확장한 것으로 볼 수 있다. 실전 LiDAR-관성 오도메트리인 FAST-LIO2 역시 매니폴드에서 동작하는 IEKF를 사용해, 수백~수천 개의 LiDAR point-to-plane 잔차를 상태 갱신에 집어넣고 반복해서 재선형화한다. 한 번만 선형화할 때보다 관측 잔차의 곡률을 훨씬 잘 따라가지만, 실제로 정확도가 얼마나 올라가고 몇 회 만에 수렴하는지는 초기 오차 크기, 주변 환경의 기하 구조, 수렴 판정 기준에 따라 달라진다.
+수학적으로 보면 IEKF의 반복 갱신은 단일 시점의 관측 갱신 문제를 Gauss-Newton 최적화로 푸는 것과 동치다(Bell & Cathey, 1993). 뒤에서 다룰 §4.5의 factor graph 최적화는 이 같은 Gauss-Newton 원리를 단일 시점 대신 전체 궤적으로 확장한 접근이다. 실전 LiDAR-관성 오도메트리인 FAST-LIO2 역시 매니폴드에서 동작하는 IEKF를 쓴다. 스캔마다 수백~수천 개의 LiDAR point-to-plane 잔차를 상태 갱신에 집어넣고 반복해서 재선형화하는 방식이다. 한 번만 선형화할 때보다 관측 잔차의 곡률을 훨씬 잘 따라가지만, 실제 정확도 향상 폭과 수렴 반복 횟수는 초기 오차 크기, 주변 환경의 기하 구조, 수렴 판정 기준이 좌우한다.
 
-지금까지 살펴본 KF, EKF, ESKF, UKF, IEKF는 모두 사후 분포를 단 하나의 가우시안 $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$로 요약한다는 공통점이 있다. 하지만 로봇의 위치 후보가 여러 곳에 동시에 떠 있는 다봉 분포나, 가우시안 하나로 덮기 힘든 극심한 비선형 시스템 앞에서는 이 가정이 무너진다. 이때 분포 자체를 수식 대신 수많은 입자 샘플의 집합으로 직접 표현하는 방법이 Particle Filter다.
+KF, EKF, ESKF, UKF, IEKF는 모두 사후 분포를 단 하나의 가우시안 $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$로 요약한다. 하지만 로봇의 위치 후보가 여러 곳에 동시에 떠 있는 다봉 분포나, 가우시안 하나로 덮기 힘든 극심한 비선형 시스템 앞에서는 이 가정이 무너진다. 이때 분포 자체를 수식 대신 수많은 입자 샘플의 집합으로 직접 표현하는 방법이 Particle Filter다.
 
 ---
 
 ## 4.3 Particle Filter
 
-앞선 칼만 필터 계열은 사후 분포가 하나의 봉우리만 갖는 가우시안이라는 전제 위에서 빠르게 동작한다. 하지만 전역 위치 추정(global localization)에서 로봇이 대칭적인 복도 어디쯤에 있는지 여러 가능성을 동시에 품어야 하거나, 가우시안 하나로 감당하기 어려운 비선형 동역학을 만났을 때는 모수적 가정 자체를 내려놓아야 한다. Particle Filter는 확률 분포의 형태를 미리 가정하지 않고 수많은 표본(particle)의 집합으로 분포를 직접 표현한다.
+앞선 칼만 필터 계열은 사후 분포가 하나의 봉우리만 갖는 가우시안이라는 전제 위에서 빠르게 동작한다. 하지만 전역 위치 추정(global localization)처럼 대칭적인 복도에서 여러 가능성을 동시에 품어야 할 때가 있다. 가우시안 하나로 감당하기 어려운 비선형 동역학을 만났을 때도 마찬가지다. 이럴 때는 모수적 가정 자체를 내려놓아야 한다. Particle Filter는 확률 분포의 형태를 미리 가정하지 않고 수많은 표본(particle)의 집합으로 분포를 직접 표현한다.
 
 ### 4.3.1 Sequential Monte Carlo (SMC) 개요
 
-Particle Filter(PF), 곧 Sequential Monte Carlo(SMC) 방법은 사후 분포를 가중치가 붙은 샘플 집합으로 근사한다. 상태 공간 곳곳에 입자를 뿌려 두고 관측과 잘 맞는 입자에 높은 가중치를 주는 방식이므로, 가우시안 가정이 필요 없고 봉우리가 여러 개인 다봉(multimodal) 분포나 비선형성이 강한 시스템도 자연스럽게 다룬다.
+Particle Filter(PF), 곧 Sequential Monte Carlo(SMC) 방법은 사후 분포를 가중치가 붙은 샘플 집합으로 근사한다. 상태 공간 곳곳에 입자를 뿌려 두고 관측과 잘 맞는 입자에 높은 가중치를 주는 방식이다. 가우시안 가정이 필요 없어 봉우리가 여러 개인 다봉(multimodal) 분포나 비선형성이 강한 시스템도 자연스럽게 다룬다.
 
 사후 분포를 입자로 근사할 때는 디랙 델타 함수의 가중 합으로 적는다.
 
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k}) \approx \sum_{i=1}^{N} w_k^{(i)} \delta(\mathbf{x}_k - \mathbf{x}_k^{(i)})$$
 
-이 식의 각 요소는 다음을 뜻한다.
+각 기호의 뜻은 다음과 같다.
 - $N$: 전체 입자 수
 - $\mathbf{x}_k^{(i)}$: $i$번째 입자가 가리키는 상태
 - $w_k^{(i)}$: $i$번째 입자의 정규화된 가중치 ($\sum_{i=1}^N w_k^{(i)} = 1$)
 - $\delta(\cdot)$: 디랙 델타 함수
 
-입자 수가 무한히 커질수록($N \to \infty$) 이 경험적 분포는 실제 사후 분포에 수렴한다. 실제 구현에서는 연산 예산 안에서 유한 개의 입자만 유지하며, 필요한 입자 수는 상태 공간의 차원과 분포의 복잡도를 보고 정한다.
+입자 수가 무한히 커질수록($N \to \infty$) 이 경험적 분포는 실제 사후 분포에 수렴한다. 실제 구현에서는 연산 예산 안에서 유한 개의 입자만 유지하며, 필요한 입자 수는 상태 공간 차원과 분포의 복잡도를 보고 정한다.
 
 ### 4.3.2 Importance Sampling
 
-이론적으로는 실제 사후 분포 $p(\mathbf{x}_k \mid \mathbf{z}_{1:k})$에서 곧바로 샘플을 뽑고 싶지만, 그 분포 자체를 모르기 때문에 직접 샘플링할 수 없다. 대신 샘플을 뽑기 쉬운 제안 분포(proposal distribution) $q(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{z}_k)$에서 입자를 생성한 뒤, 실제 분포와 제안 분포 사이의 비율인 중요도 가중치(importance weight)를 곱해 분포의 편향을 보정한다.
+이론적으로는 실제 사후 분포 $p(\mathbf{x}_k \mid \mathbf{z}_{1:k})$에서 곧바로 샘플을 뽑고 싶지만, 그 분포 자체를 모르기 때문에 직접 샘플링할 수 없다. 대신 샘플을 뽑기 쉬운 제안 분포(proposal distribution) $q(\mathbf{x}_k \mid \mathbf{x}_{k-1}, \mathbf{z}_k)$에서 입자를 생성한다. 그 뒤 실제 분포와 제안 분포의 비율인 중요도 가중치(importance weight)를 곱해 편향을 보정한다.
 
 입자의 가중치를 매 스텝 재귀적으로 갱신하는 규칙은 전체 궤적의 사후 확률에 Bayes 정리를 적용해 얻을 수 있다.
 
@@ -631,7 +633,7 @@ $$w_k^{(i)} \propto w_{k-1}^{(i)} \cdot p(\mathbf{z}_k \mid \mathbf{x}_k^{(i)})$
 
 ### 4.3.3 Resampling
 
-전파와 가중치 곱셈만 몇 단계 반복하면 금세 **가중치 퇴화(weight degeneracy)** 현상이 나타나는데, 가중치 대부분이 극소수 입자에게만 몰리고 나머지 입자의 가중치는 0에 가까워진다. 쓸모 있는 입자가 사실상 몇 개 남지 않게 되면 사후 분포 근사의 정확도가 급격히 무너진다.
+전파와 가중치 곱셈만 몇 단계 반복하면 금세 **가중치 퇴화(weight degeneracy)** 현상이 나타난다. 가중치 대부분이 극소수 입자에게만 몰리고 나머지 입자의 가중치는 0에 가까워지는 것이다. 쓸모 있는 입자가 사실상 몇 개 남지 않게 되면 사후 분포 근사의 정확도가 급격히 무너진다.
 
 퇴화가 얼마나 진행되었는지는 유효 입자 수(effective sample size)로 진단한다.
 
@@ -639,13 +641,13 @@ $$N_{\text{eff}} = \frac{1}{\sum_{i=1}^N (w_k^{(i)})^2}$$
 
 모든 입자의 가중치가 $1/N$으로 고르면 $N_{\text{eff}} = N$이 되고, 가중치가 한 입자에 쏠리면 $N_{\text{eff}} \approx 1$로 떨어진다. 보통 $N_{\text{eff}}$가 임계값(흔히 $N/2$) 아래로 내려가면 리샘플링(resampling)을 한다.
 
-**리샘플링**은 가중치가 큰 입자는 여러 개로 복제하고 가중치가 미미한 입자는 걸러낸 뒤, 살아남은 $N$개 입자의 가중치를 다시 $1/N$로 균등하게 초기화하는 단계다. 대표적인 리샘플링 기법 세 가지는 난수를 추출하는 방식에 따라 분산 특성이 갈린다.
+**리샘플링**은 가중치가 큰 입자는 여러 개로 복제하고 가중치가 미미한 입자는 걸러낸 뒤, 살아남은 $N$개 입자의 가중치를 다시 $1/N$로 균등하게 초기화하는 단계다. 대표적인 리샘플링 기법 세 가지는 난수를 추출하는 방식이 서로 달라 분산 특성도 갈린다.
 
 - **Multinomial Resampling**: 현재 가중치를 이산 확률 분포로 보고 $N$번 독립적으로 복원 추출한다. 개념이 가장 단순하지만 추첨 편차(분산)가 크다.
-- **Systematic Resampling**: 균등 난수 $U_0 \sim \text{Uniform}(0, 1/N)$을 단 하나만 뽑은 뒤, $U_i = U_0 + (i-1)/N$ 간격으로 누적 분포(CDF)를 훑어 입자를 선택한다. 구현이 간단하고 계산량도 적으며 대개 multinomial 방식보다 분산이 작다. 다만 가중치 배열 형태에 따라서는 다른 기법보다 분산이 더 크게 나올 수도 있다(Douc, Cappé & Moulines, 2005).
+- **Systematic Resampling**: 균등 난수 $U_0 \sim \text{Uniform}(0, 1/N)$을 단 하나만 뽑은 뒤, $U_i = U_0 + (i-1)/N$ 간격으로 누적 분포(CDF)를 훑어 입자를 선택한다. 구현이 간단하고 계산량도 적으며 대개 multinomial 방식보다 분산이 작다. 다만 가중치 배열 형태가 특수하면 다른 기법보다 분산이 더 크게 나올 수도 있다(Douc, Cappé & Moulines, 2005).
 - **Stratified Resampling**: Systematic처럼 $[0,1)$ 구간을 $N$등분하되, 각 소구간마다 독립적인 균등 난수를 하나씩 뽑아 입자를 고른다.
 
-아래 파이썬 코드는 `systematic_resampling`과 이를 결합한 가장 기본적인 Bootstrap Particle Filter(SIR: Sampling Importance Resampling)를 구현한 예제다. 운동 모델의 전이 분포에서 입자를 전파하고, 가우시안 관측 우도로 가중치를 갱신한 뒤 $N_{\text{eff}} < N/2$일 때만 리샘플링을 발동하는 전형적인 흐름을 확인할 수 있다.
+아래 파이썬 코드는 `systematic_resampling`을 결합한 기본적인 Bootstrap Particle Filter(SIR: Sampling Importance Resampling) 구현이다. 운동 모델의 전이 분포에서 입자를 전파하고 가우시안 관측 우도로 가중치를 갱신한 뒤, $N_{\text{eff}} < N/2$일 때만 리샘플링이 작동하는 흐름을 볼 수 있다.
 
 ```python
 import numpy as np
@@ -743,7 +745,7 @@ $$p(\mathbf{x}_1, \mathbf{x}_2 \mid \mathbf{z}_{1:k}) = p(\mathbf{x}_2 \mid \mat
 - $p(\mathbf{x}_1 \mid \mathbf{z}_{1:k})$: 입자 필터로 비모수 근사
 - $p(\mathbf{x}_2 \mid \mathbf{x}_1, \mathbf{z}_{1:k})$: 각 입자에 딸린 독립적인 칼만 필터로 해석적 추적
 
-**Rao-Blackwell 정리**는 이렇게 조건부 해석 추정을 결합해 얻은 추정량의 분산이, 같은 수의 입자로 상태 전체를 샘플링하는 순수 Particle Filter의 분산보다 결코 크지 않음을 보장한다.
+**Rao-Blackwell 정리**는 이렇게 조건부 해석 추정을 결합해 얻은 추정량의 분산이 순수 Particle Filter보다 결코 크지 않음을 보장한다. 같은 수의 입자로 상태 전체를 샘플링할 때보다 분산이 작거나 같다.
 
 $$\text{Var}[\hat{\mathbf{x}}_{\text{RBPF}}] \leq \text{Var}[\hat{\mathbf{x}}_{\text{PF}}]$$
 
@@ -752,7 +754,7 @@ $$\text{Var}[\hat{\mathbf{x}}_{\text{RBPF}}] \leq \text{Var}[\hat{\mathbf{x}}_{\
 - $\mathbf{x}_1 = \mathbf{x}_{0:k}^{\text{robot}}$ (로봇 경로) → 입자 필터
 - $\mathbf{x}_2 = \{\mathbf{m}_1, \ldots, \mathbf{m}_M\}$ (랜드마크 집합) → 각 입자에 매달린 $M$개의 독립 2D EKF
 
-로봇 경로가 주어지면 서로 다른 랜드마크의 위치 추정이 조건부 독립이 된다는 성질을 이용한 설계다. 데이터 연관(어떤 관측이 어느 랜드마크에 해당하는지)을 이미 알고 있다고 가정하자. 이때 맵을 균형 이진 트리로 관리하는 FastSLAM은 입자가 $N$개, 랜드마크가 $M$개일 때 한 번의 갱신 비용이 $O(N \log M)$에 그친다. 거대한 단일 공분산 행렬을 갱신해야 하는 EKF-SLAM의 $O(M^2)$과 비교하면 랜드마크가 많을수록 격차가 크게 벌어진다.
+로봇 경로가 주어지면 서로 다른 랜드마크의 위치 추정이 조건부 독립이 된다는 성질을 이용한 설계다. 데이터 연관(어떤 관측이 어느 랜드마크에 해당하는지)이 이미 주어졌다고 하자. 맵을 균형 이진 트리로 관리하는 FastSLAM은 입자가 $N$개, 랜드마크가 $M$개일 때 한 번의 갱신 비용이 $O(N \log M)$에 그친다. 거대한 단일 공분산 행렬을 갱신해야 하는 EKF-SLAM의 $O(M^2)$과 비교하면 랜드마크가 많을수록 격차가 크게 벌어진다.
 
 ### 4.3.5 Particle Filter의 한계와 현재 위치
 
@@ -764,13 +766,13 @@ Particle Filter의 가장 근본적인 한계는 **차원의 저주(curse of dim
 - **Global Localization (MCL)**: 이미 지도를 갖고 있는 상태에서 로봇이 어디서 출발했는지 모를 때 유용하다. 닮은 복도가 여럿 있어 사후 분포에 봉우리가 여럿 솟아도 입자들이 자연스럽게 여러 가설을 동시에 유지하기 때문이다. 운용 도중 누군가 로봇을 들어 다른 곳으로 옮기는 상황(kidnapped robot problem)에 대비해 입자를 다시 퍼뜨리는 복구 로직을 함께 넣기도 한다.
 - **저차원 비선형 추정**: 상태 차원은 낮지만 비선형성이 극심하거나 노이즈가 비가우시안인 특수 문제.
 
-반면 3차원 공간의 고차원 상태 추정과 정밀한 궤적 복원에는 앞서 본 Kalman 필터 계열(특히 ESKF)이나, 이제부터 살펴볼 비선형 최적화 기반 스무딩이 주력으로 쓰인다.
+반면 3차원 공간의 고차원 상태 추정과 정밀한 궤적 복원에는 Kalman 필터 계열(특히 ESKF)이나 비선형 최적화 기반 스무딩이 주력으로 쓰인다.
 
 ---
 
 ## 4.4 필터링과 스무딩
 
-앞에서 다룬 칼만 필터와 파티클 필터는 모두 현재 시각의 상태만 남기고 과거 상태를 흘려보내는 재귀 필터다. 그런데 로봇이 한 번 지나간 뒤에 들어온 관측은 과거의 추정치까지 더 정확히 고쳐 쓸 수 있는 귀중한 단서다. 현대의 고정밀 VIO와 SLAM이 왜 단일 시점 필터링에서 여러 시점을 함께 푸는 스무딩(smoothing)과 비선형 최적화로 중심을 옮겼는지, 두 패러다임의 구조적 차이를 짚어 본다.
+칼만 필터와 파티클 필터는 모두 현재 시각의 상태만 남기고 과거 상태를 흘려보내는 재귀 필터다. 그러나 로봇이 한 번 지나간 뒤에 들어온 관측은 과거의 추정치까지 보정할 수 있는 추가 정보가 된다. 이 때문에 현대의 고정밀 VIO와 SLAM에서는 단일 시점 필터링에서 여러 시점을 함께 푸는 스무딩(smoothing)과 비선형 최적화로 무게 중심이 이동했다.
 
 ### 4.4.1 Filtering과 Smoothing의 차이
 
@@ -782,7 +784,7 @@ $$p(\mathbf{x}_k \mid \mathbf{z}_{1:k})$$
 **Smoothing**은 시각 $k$ 이후에 들어온 관측까지 모두 동원해 과거 시점의 상태까지 함께 되돌아보며 추정한다.
 $$p(\mathbf{x}_k \mid \mathbf{z}_{1:T}), \quad k < T$$
 
-확률 모델이 정확하고 동일한 손실 함수를 쓴다면, 미래 관측까지 추가 정보로 조건지은 smoother의 평균 Bayes risk는 filter보다 클 수 없다. 물론 개별 궤적 하나의 실제 오차나 근사 최적화 결과에서는 smoother 쪽 오차가 더 크게 나오는 경우도 있다. 실시간 시스템에서는 용도와 지연 허용 범위에 따라 한 스텝씩 갱신하는 필터뿐 아니라 incremental smoother나 fixed-lag smoother도 널리 쓴다. 전체 주행 데이터를 다 모은 뒤, 최고 정밀도가 필요한 후처리에서는 batch smoother를 돌린다.
+확률 모델이 정확하고 동일한 손실 함수를 쓴다면, 미래 관측까지 추가 정보로 조건지은 smoother의 평균 Bayes risk는 filter보다 클 수 없다. 물론 개별 궤적 하나의 실제 오차나 근사 최적화 결과에서는 smoother 쪽 오차가 더 크게 나오는 경우도 있다. 실시간 시스템에서는 용도와 지연 허용 범위에 맞추어 한 스텝씩 갱신하는 필터와 incremental 또는 fixed-lag smoother를 고루 쓴다. 전체 주행 데이터를 다 모은 뒤 최고 정밀도가 필요한 후처리에는 batch smoother를 돌린다.
 
 ### 4.4.2 Fixed-Lag Smoother
 
@@ -790,13 +792,13 @@ $$p(\mathbf{x}_k \mid \mathbf{z}_{1:T}), \quad k < T$$
 
 $$p(\mathbf{x}_{k-L} \mid \mathbf{z}_{1:k})$$
 
-Fixed-lag smoother는 순수 filtering과 full smoothing의 중간 역할을 한다. 결과 확정에 $L$단계만큼의 지연(latency)을 감수하거나 최근 창 안의 상태만 유지하는 대신, 그사이에 새로 들어온 관측으로 직전 상태들의 선형화 오차를 바로잡을 수 있기 때문이다.
+Fixed-lag smoother는 순수 filtering과 full smoothing의 중간 역할을 한다. 결과 확정에 $L$단계의 지연(latency)을 감수하거나 최근 창 안의 상태만 유지하는 대신, 새로 들어온 관측으로 직전 상태들의 선형화 오차를 바로잡을 수 있기 때문이다.
 
 VINS-Mono나 ORB-SLAM3 같은 슬라이딩 윈도우 기반 최적화 시스템도 이 fixed-lag smoothing 철학과 궤를 같이한다. 정해진 윈도우 안에 살아 있는 최근 키프레임들의 포즈와 특징점을 함께 다시 선형화하며 최적화하기 때문이다. 다만 필터와 슬라이딩 윈도우 최적화 가운데 어느 쪽이 더 정확한지를 공정하게 따지려면 계산 예산, 관측 모델, 평가 데이터셋을 동일하게 맞춘 비교가 필요하다.
 
 ### 4.4.3 Full Smoothing (Batch Optimization)
 
-Full smoothing(batch optimization)은 전체 주행이 끝났을 때, 혹은 충분한 구간이 쌓였을 때 모든 관측 $\mathbf{z}_{1:T}$를 한꺼번에 조건으로 걸어 전체 궤적 $\mathbf{x}_{0:T}$의 결합 사후 분포를 추정하는 방식이다.
+Full smoothing(batch optimization)은 전체 주행이 끝났을 때, 혹은 충분한 구간이 쌓였을 때 실행한다. 모든 관측 $\mathbf{z}_{1:T}$를 한꺼번에 조건으로 걸어 전체 궤적 $\mathbf{x}_{0:T}$의 결합 사후 분포를 추정하는 방식이다.
 
 $$p(\mathbf{x}_{0:T} \mid \mathbf{z}_{1:T})$$
 
@@ -804,31 +806,31 @@ $$p(\mathbf{x}_{0:T} \mid \mathbf{z}_{1:T})$$
 
 $$\mathbf{x}_{0:T}^* = \arg\max_{\mathbf{x}_{0:T}} p(\mathbf{x}_{0:T} \mid \mathbf{z}_{1:T})$$
 
-여기에 관측 노이즈와 운동 노이즈가 가우시안이라는 가정을 얹고 음의 로그를 취하면, 확률 최대화 문제가 곧바로 가중 잔차 제곱합을 줄이는 비선형 최소자승(Nonlinear Least Squares, NLS) 문제로 바뀐다. 이것이 §4.5에서 다룰 factor graph 기반 최적화의 출발점이다.
+여기에 관측 노이즈와 운동 노이즈가 가우시안이라는 가정을 얹고 음의 로그를 취한다. 그러면 확률 최대화 문제가 곧바로 가중 잔차 제곱합을 줄이는 비선형 최소자승(Nonlinear Least Squares, NLS) 문제로 바뀐다. 이것이 §4.5에서 다룰 factor graph 기반 최적화의 출발점이다.
 
 ### 4.4.4 왜 현대 SLAM은 Filtering에서 Optimization으로 갔는가
 
-2000년대 초반까지만 해도 SLAM 연구의 주류는 EKF-SLAM이었으나, 이후 점차 graph-based optimization(batch·incremental smoothing) 쪽으로 무게 중심이 이동했다. 그 배경에는 네 가지 결정적인 이유가 있다.
+2000년대 초반까지만 해도 SLAM 연구의 주류는 EKF-SLAM이었다. 하지만 이후 점차 graph-based optimization(batch·incremental smoothing) 쪽으로 무게 중심이 이동했다. 그 배경에는 네 가지 결정적인 이유가 있다.
 
 **1. 선형화 지점의 문제 (Linearization Point)**
 
-기본 EKF는 시각 $k$의 관측이 들어왔을 때 그 시점의 추정치에서 자코비안을 딱 한 번 계산해 상태를 갱신한 뒤, 그 결정을 영구히 굳혀 버린다. 나중에 훨씬 정확한 관측이 들어와 궤적 추정치가 개선되더라도 이미 지나간 시점의 자코비안을 소급해 고치지 않는다. 반면 batch optimization은 반복 단계마다 최신 추정치 전체에서 자코비안을 다시 계산(relinearize)해 1차 근사 오차를 꾸준히 깎아 나간다.
+기본 EKF는 시각 $k$에 관측이 들어오면 현재 추정치에서 자코비안을 딱 한 번 계산해 상태를 갱신한 뒤 그 결정을 영구히 굳혀 버린다. 나중에 훨씬 정확한 관측이 들어와 궤적 추정치가 개선되더라도 이미 지난 시점의 자코비안을 소급해 고치지 않는다. 반면 batch optimization은 반복 단계마다 최신 추정치 전체에서 자코비안을 다시 계산(relinearize)해 1차 근사 오차를 꾸준히 깎아 나간다.
 
-실제로 [Strasdat et al. (2012) "Visual SLAM: Why Filter?"](https://doi.org/10.1016/j.imavis.2012.02.009)는 monocular와 stereo SLAM 실험에서 같은 계산 시간 예산이 주어졌을 때 프레임 수를 늘리기보다 한 프레임당 추적하는 특징점 수를 늘리는 편이 정확도 향상에 훨씬 효과적임을 보였다. 그런데 특징점 수를 $M$이라 할 때 bundle adjustment(최적화)의 계산 비용은 특징점 수에 선형으로 늘어나는 반면, 공분산 행렬 전체를 들고 다니는 EKF-SLAM은 계산 비용이 3제곱에 비례해 폭증한다. 따라서 특징점을 많이 쓸수록 최적화 쪽이 압도적으로 유리해진다.
+실제로 [Strasdat et al. (2012) "Visual SLAM: Why Filter?"](https://doi.org/10.1016/j.imavis.2012.02.009)는 monocular와 stereo SLAM 실험으로 이 차이를 뒷받침했다. 같은 계산 시간 예산이 주어졌을 때, 프레임 수를 늘리기보다 프레임당 추적하는 특징점 수를 늘리는 편이 정확도 향상에 훨씬 효과적이라는 것이다. 특징점 수를 $M$이라 할 때 bundle adjustment(최적화)의 계산 비용은 $M$에 선형으로 늘어난다. 반면 공분산 행렬 전체를 들고 다니는 EKF-SLAM은 계산 비용이 3제곱에 비례해 폭증한다. 따라서 특징점을 많이 쓸수록 최적화 쪽이 크게 유리해진다.
 
 **2. 일관성(Consistency) 문제**
 
 GPS 같은 절대 외부 기준이 없는 SLAM이나 VIO에서는 추정된 궤적과 지도를 전역 좌표계와 함께 통째로 평행 이동하거나 회전시켜도 센서 관측값 자체는 전혀 변하지 않는다. 이렇게 관측만으로 결정되지 않는 전역 자유도를 **gauge freedom**이라 부르며, 이 방향은 시스템의 관측 불가능 방향(unobservable direction)이 된다. 차원은 문제마다 달라서 2D SLAM은 3개, 3D SLAM은 6개, 중력 방향이 관측되는 VIO는 전역 위치 3축과 중력축 둘레의 yaw 회전까지 모두 4개의 gauge freedom을 갖는다. 실제 구현에서는 첫 번째 포즈를 고정하는 식으로 이 자유도를 묶어 둔다.
 
-문제는 EKF가 매 스텝 서로 다른 추정치에서 선형화를 반복할 때 불거진다. 선형화 지점이 달라지면 원래는 관측 불가능해야 할 gauge 방향으로 가짜 정보가 스며들어 필터가 불확실성을 실제보다 과소평가하게 되는데, 이를 필터가 일관성(consistency)을 잃었다고 한다. 이를 막으려면 선형화한 뒤에도 관측 불가능 방향이 그대로 영공간(nullspace)에 남도록 강제하는 FEJ(First-Estimate Jacobian)나 observability-constrained 기법을 써야 한다.
+선형화 지점이 달라지면 원래 관측 불가능해야 할 gauge 방향으로 가짜 정보가 스며든다. 그 결과 필터가 불확실성을 실제보다 과소평가하게 되는데, 이를 필터가 일관성(consistency)을 잃었다고 한다. 이를 막으려면 선형화 뒤에도 관측 불가능 방향이 그대로 영공간(nullspace)에 남도록 강제해야 한다. FEJ(First-Estimate Jacobian)나 observability-constrained 기법이 바로 그 역할을 한다.
 
 **3. 스케일러빌리티(Scalability)**
 
-EKF-SLAM은 랜드마크가 $M$개일 때 랜드마크 사이의 상호 상관관계를 모두 저장해야 하므로 공분산 행렬이 빽빽해(dense)지고, 원소 수와 한 번 갱신하는 비용이 모두 $O((n + 3M)^2)$로 커진다. 반대로 graph-based SLAM이 다루는 정보 행렬(information matrix, 근사 Hessian)은 본질적으로 희소(sparse)하다. 각 포즈나 랜드마크가 실제로 관측이나 odometry로 직접 이어진 이웃 변수와만 엮여 있어 행렬의 원소 대부분이 0이기 때문이다. 이 희소 구조를 살려 풀면 dense 행렬 연산보다 계산량을 극적으로 줄일 수 있다. 다만 실제로 얼마나 빨라지는지는 그래프의 연결 구조, 변수 소거(elimination) 순서, 그리고 변수 제거 과정에서 새로 생기는 비영(non-zero) 항인 fill-in이 얼마나 억제되는지에 따라 달라진다.
+EKF-SLAM은 랜드마크가 $M$개일 때 랜드마크 사이의 상호 상관관계를 모두 저장해야 하므로 공분산 행렬이 빽빽해(dense)진다. 원소 수와 한 번 갱신하는 비용도 모두 $O((n + 3M)^2)$로 커진다. 반대로 graph-based SLAM이 다루는 정보 행렬(information matrix, 근사 Hessian)은 본질적으로 희소(sparse)하다. 각 포즈나 랜드마크가 실제로 관측이나 odometry로 직접 이어진 이웃 변수와만 엮여 있어 행렬의 원소 대부분이 0이기 때문이다. 이 희소 구조를 살려 풀면 dense 행렬 연산보다 계산량을 크게 줄일 수 있다. 다만 실제 속도 향상 폭은 그래프의 연결 구조, 변수 소거(elimination) 순서, 그리고 소거 과정에서 새로 생기는 비영(non-zero) 항인 fill-in 억제 정도가 결정한다.
 
 **4. Loop closure 처리**
 
-로봇이 한참을 돌다가 예전에 지나왔던 장소로 되돌아왔을 때(loop closure), 필터로 과거 궤적 전체를 고치려면 지나온 모든 상태와 공분산 상관을 계속 유지해야 하므로 계산 부담이 크게 불어난다. 반면 그래프 기반 시스템에서는 두 시점의 포즈를 잇는 loop closure factor(제약 조건) 하나만 그래프에 꽂아 넣고 다시 최적화하면 오차가 전체 궤적에 자연스럽게 분배된다.
+로봇이 한참을 돌다가 예전에 지나왔던 장소로 되돌아왔을 때(loop closure), 필터로 과거 궤적 전체를 고치기는 버겁다. 지나온 모든 상태와 공분산 상관을 계속 유지해야 하므로 계산 부담이 크게 불어나기 때문이다. 반면 그래프 기반 시스템에서는 두 시점의 포즈를 잇는 loop closure factor(제약 조건) 하나만 그래프에 꽂아 넣고 다시 최적화하면 오차가 전체 궤적에 자연스럽게 분배된다.
 
 두 패러다임의 핵심 차이를 정리하면 아래 표와 같다.
 
@@ -841,28 +843,28 @@ EKF-SLAM은 랜드마크가 $M$개일 때 랜드마크 사이의 상호 상관�
 | 계산량 | 상태와 관측 구조에 의존 | 그래프 구조·소거 순서·fill-in에 의존 |
 | 일관성 | 선형화·관측 가능성 처리가 필요 | 재선형화만으로 보장되지 않으며 gauge·마지널라이제이션 처리가 필요 |
 
-그렇다고 필터가 완전히 자취를 감춘 것은 아니다. [MSCKF (Mourikis & Roumeliotis, 2007)](https://ieeexplore.ieee.org/document/4209642)와 OpenVINS는 슬라이딩 윈도우 안의 포즈만 유지하며 연산 자원이 빠듯한 플랫폼에서도 맹활약하고 있고, FAST-LIO2는 매니폴드 IEKF에 증분식 k-d 트리(ikd-tree)를 결합해 고속 LiDAR-관성 오도메트리를 구현했다. 필터와 최적화 가운데 어느 쪽이 더 우월한지는 단정할 수 없으며, 실제 비교는 동일한 데이터셋과 센서 구성, 계산 예산을 맞춘 실험으로 가려야 한다.
+그렇다고 필터가 완전히 자취를 감춘 것은 아니다. [MSCKF (Mourikis & Roumeliotis, 2007)](https://ieeexplore.ieee.org/document/4209642)와 OpenVINS는 슬라이딩 윈도우 안의 포즈만 유지하는 방식으로 연산 자원이 빠듯한 플랫폼에서도 널리 쓰이고 있다. LiDAR 분야에서는 FAST-LIO2가 매니폴드 IEKF에 증분식 k-d 트리(ikd-tree)를 결합해 고속 LiDAR-관성 오도메트리를 구현했다. 필터와 최적화 가운데 어느 쪽이 더 우월한지는 단정할 수 없으며, 실제 비교는 동일한 데이터셋과 센서 구성, 계산 예산을 맞춘 실험으로 가려야 한다.
 
-이제 관점을 최적화 쪽으로 돌려, 서로 다른 센서 측정을 그래프 위의 제약 조건으로 엮어 풀고 3차원 회전을 매니폴드 위에서 다루는 Factor Graph 기법을 자세히 살펴보자.
+그래프 기반 스무딩을 실시간 시스템으로 구현하려면 factor의 희소성과 3차원 회전의 매니폴드 구조를 직접 표현할 수 있어야 한다.
 
 ---
 
 ## 4.5 Factor Graph & Optimization
 
-앞에서 최적화 기반 스무딩이 왜 유리한지 살펴보았다면, 이제 그 최적화 문제를 실제로 어떻게 표현하고 푸는지 들여다볼 차례다. Factor graph는 서로 다른 시각에 들어온 카메라·LiDAR·IMU·GPS 측정을 하나의 그래프로 엮어 희소 비선형 최소자승 문제로 바꾸어 주는 표준 프레임워크다.
+Factor graph는 서로 다른 시각에 들어온 카메라·LiDAR·IMU·GPS 측정을 하나의 그래프로 엮어 희소 비선형 최소자승 문제로 정식화하는 표준 프레임워크다.
 
 ### 4.5.1 Factor Graph 표현
 
-Factor graph는 확률적 그래피컬 모델(probabilistic graphical model)의 한 갈래로, 추정하려는 **변수(variable) 노드**와 그 변수들 사이의 제약을 나타내는 **인자(factor) 노드**를 선으로 잇는 이분 그래프(bipartite graph)다. 전체 사후 확률은 그래프 안의 모든 factor를 곱한 형태에 비례한다.
+Factor graph는 확률적 그래피컬 모델(probabilistic graphical model)의 한 갈래다. 추정하려는 **변수(variable) 노드**와 그 변수들 사이의 제약을 나타내는 **인자(factor) 노드**를 잇는 이분 그래프(bipartite graph)로 정의한다. 전체 사후 확률은 그래프 안의 모든 factor를 곱한 형태에 비례한다.
 
 $$p(\mathbf{X} \mid \mathbf{Z}) \propto \prod_{i} f_i(\mathbf{X}_i)$$
 
-이 식의 각 요소는 다음을 나타낸다.
+식에서 각 기호는 다음을 뜻한다.
 - $\mathbf{X} = \{\mathbf{x}_0, \mathbf{x}_1, \ldots, \mathbf{x}_T, \mathbf{l}_1, \ldots, \mathbf{l}_M\}$: 추정해야 할 변수 노드들의 집합 (로봇 포즈, 랜드마크 위치, 센서 바이어스 등)
 - $f_i(\mathbf{X}_i)$: $i$번째 factor이자 포텐셜 함수(potential function)다. 이 factor에 연결된 변수 부분집합 $\mathbf{X}_i$를 받아, 그 값들이 관측 데이터나 사전 정보와 얼마나 잘 들어맞는지 나타내는 음이 아닌 수를 반환한다.
 - $\mathbf{Z}$: 지금까지 수집한 모든 관측
 
-요컨대 factor 하나가 곧 센서 관측 하나 또는 사전 제약 하나에 대응한다. 센서나 제약의 종류에 따라 그래프에 올라가는 factor의 연결 구조와 의미도 달라진다.
+요컨대 factor 하나가 곧 센서 관측 하나 또는 사전 제약 하나에 대응한다. 센서나 제약 종류에 따라 그래프에 올라가는 factor의 연결 구조와 의미도 달라진다.
 
 | Factor 유형 | 연결하는 변수 | 의미 |
 |------------|-------------|------|
@@ -878,7 +880,7 @@ $$p(\mathbf{X} \mid \mathbf{Z}) \propto \prod_{i} f_i(\mathbf{X}_i)$$
 
 ### 4.5.2 MAP Inference = Nonlinear Least Squares
 
-노이즈가 가우시안 분포를 따른다고 놓으면, 확률 추론 문제가 놀랄 만큼 깔끔한 최적화 문제로 바뀐다. 가우시안 오차 가정에서 각 factor는 다음과 같은 지수 함수 꼴을 띤다.
+노이즈가 가우시안 분포를 따른다고 놓으면, 확률 추론 문제가 그대로 최적화 문제로 바뀐다. 가우시안 오차 가정에서 각 factor는 다음과 같은 지수 함수 꼴을 띤다.
 
 $$f_i(\mathbf{X}_i) \propto \exp\left(-\frac{1}{2} \|\mathbf{r}_i(\mathbf{X}_i)\|^2_{\boldsymbol{\Sigma}_i}\right)$$
 
@@ -926,23 +928,23 @@ Gauss-Newton에서는 정규 방정식을 풀어 얻은 보정량 $\Delta\mathbf
 
 $$\mathbf{X}^{(k+1)} = \mathbf{X}^{(k)} \boxplus \Delta\mathbf{X}^{(k)}$$
 
-각 반복에서 정규 방정식을 풀 때는 보통 $\mathbf{H} = \mathbf{L}\mathbf{L}^\top$처럼 희소 Cholesky 분해를 적용한 뒤 전방·후방 대입으로 해를 구한다. 이때 변수를 어떤 순서로 배열하느냐(variable ordering)에 따라 분해 인자 $\mathbf{L}$ 안에 원래 0이던 자리가 채워지는 fill-in의 양이 크게 달라지므로, 실전 솔버는 COLAMD 같은 근사 최소 차수 순서(approximate minimum degree ordering) 알고리즘으로 변수를 미리 재배치한다.
+각 반복에서 정규 방정식을 풀 때는 보통 $\mathbf{H} = \mathbf{L}\mathbf{L}^\top$처럼 희소 Cholesky 분해를 적용한 뒤 전방·후방 대입으로 해를 구한다. 이때 변수를 배열하는 순서(variable ordering)가 중요하다. 순서가 달라지면 분해 인자 $\mathbf{L}$ 안에서 원래 0이던 자리가 채워지는 fill-in의 양이 크게 변하기 때문이다. 그래서 실전 솔버는 COLAMD 같은 근사 최소 차수 순서(approximate minimum degree ordering) 알고리즘으로 변수를 미리 재배치한다.
 
 ### 4.5.4 Levenberg-Marquardt Method
 
-Gauss-Newton은 2차 미분 항을 버리고 $\mathbf{J}^\top\mathbf{J}$만으로 Hessian을 근사하므로, 초기 추정치가 참값에서 멀리 떨어져 있거나 잔차의 비선형성이 강하면 스텝이 너무 크게 튀어 오히려 비용이 늘거나 발산할 수 있다. **Levenberg-Marquardt(LM)** 방법은 정규 방정식의 대각 성분에 감쇠 항(damping term) $\lambda \mathbf{I}$를 더해 Gauss-Newton과 경사 하강법(gradient descent) 사이를 부드럽게 오간다.
+Gauss-Newton은 2차 미분 항을 버리고 $\mathbf{J}^\top\mathbf{J}$만으로 Hessian을 근사한다. 그래서 초기 추정치가 참값에서 멀리 떨어져 있거나 잔차의 비선형성이 강하면, 스텝이 너무 크게 튀어 오히려 비용이 늘거나 발산할 수 있다. **Levenberg-Marquardt(LM)** 방법은 정규 방정식의 대각 성분에 감쇠 항(damping term) $\lambda \mathbf{I}$를 더한다. 이 감쇠 항 덕분에 Gauss-Newton과 경사 하강법(gradient descent) 사이를 부드럽게 오간다.
 
 $$(\mathbf{H} + \lambda \mathbf{I}) \Delta\mathbf{X} = -\mathbf{b}$$
 
-감쇠 계수 $\lambda$의 크기에 따라 거동이 달라진다.
-- $\lambda$가 작으면 → $\mathbf{H}\Delta\mathbf{X} \approx -\mathbf{b}$가 되어 Gauss-Newton에 가깝게 동작한다(해 근처의 조건이 좋으면 2차 수렴에 가까운 속도로 빠르게 다가간다).
+감쇠 계수 $\lambda$를 어떻게 잡느냐로 거동이 나뉜다.
+- $\lambda$가 작으면 → $\mathbf{H}\Delta\mathbf{X} \approx -\mathbf{b}$가 되어 Gauss-Newton에 가깝게 동작한다. 해 근처에서 조건이 좋으면 2차 수렴에 가까운 속도로 빠르게 다가간다.
 - $\lambda$가 크면 → $\Delta\mathbf{X} \approx -\frac{1}{\lambda}\mathbf{b}$가 되어 gradient 반대 방향으로 조심스럽게 한 걸음씩 내딛는 경사 하강법에 가까워진다.
 
-반복마다 갱신 결과의 성패를 보고 $\lambda$를 동적으로 조절한다. 시험 삼아 계산한 스텝으로 실제 비용이 줄어들면 근사가 잘 맞았다는 뜻이므로 $\lambda$를 낮춰 Gauss-Newton 쪽으로 속도를 높이고, 반대로 비용이 늘어나면 그 스텝을 기각한 뒤 $\lambda$를 키워 보폭을 줄이고 다시 시도한다.
+반복마다 갱신 결과의 성패를 보고 $\lambda$를 동적으로 조절한다. 시험 삼아 계산한 스텝으로 실제 비용이 줄어들면 근사가 잘 맞았다는 뜻이므로 $\lambda$를 낮춰 Gauss-Newton 쪽으로 속도를 높인다. 반대로 비용이 늘어나면 그 스텝을 기각한 뒤 $\lambda$를 키워 보폭을 줄이고 다시 시도한다.
 
 ### 4.5.5 매니폴드 위의 최적화 (Optimization on Manifolds)
 
-로봇의 3D 포즈 $\mathbf{T} \in SE(3)$는 평평한 유클리드 공간이 아니라 Lie 군 매니폴드의 원소다. 만약 정규 방정식에서 나온 증분을 $4 \times 4$ 변환 행렬에 그대로 더하면 회전 부분의 직교성($\mathbf{R}^\top \mathbf{R} = \mathbf{I}$)이 즉시 깨진다. 따라서 매니폴드 위에서는 덧셈 대신 현재 추정치 $\mathbf{T}^{(k)}$의 평평한 접선 공간(tangent space)에서 6차원 증분 $\boldsymbol{\xi} \in \mathbb{R}^6$을 구한 뒤, retraction이나 exponential map으로 다시 매니폴드 위로 되돌려 놓는 방식을 쓴다.
+로봇의 3D 포즈 $\mathbf{T} \in SE(3)$는 평평한 유클리드 공간 대신 Lie 군 매니폴드 위에 놓여 있다. 정규 방정식에서 나온 증분을 $4 \times 4$ 변환 행렬에 그대로 더하면 회전 부분의 직교성($\mathbf{R}^\top \mathbf{R} = \mathbf{I}$)이 즉시 깨진다. 따라서 매니폴드 위에서는 덧셈 대신 현재 추정치 $\mathbf{T}^{(k)}$의 평평한 접선 공간(tangent space)에서 6차원 증분 $\boldsymbol{\xi} \in \mathbb{R}^6$을 구한다. 그런 뒤 retraction이나 exponential map으로 다시 매니폴드 위로 되돌려 놓는다.
 
 접선 공간의 증분을 오른쪽에 곱해 갱신하는 우측 섭동(right perturbation) 규약은 다음과 같다.
 
@@ -966,7 +968,7 @@ $$\mathbf{J}_i = \frac{\partial \mathbf{r}_i}{\partial \boldsymbol{\xi}}\bigg|_{
 
 ### 4.5.6 iSAM2: Incremental Smoothing
 
-실제 주행 중에는 새 키프레임과 관측이 계속 들어온다. 키프레임이 추가될 때마다 처음부터 끝까지 batch 최적화를 새로 돌리면 궤적이 길어질수록 연산 시간이 감당할 수 없이 늘어난다. **iSAM2**([Kaess et al., 2012](https://doi.org/10.1177/0278364911430419))는 factor graph를 매번 통째로 다시 푸는 대신, **Bayes tree**라는 자료구조를 도입해 새 관측의 영향을 받는 부분만 증분식으로 갱신한다.
+실제 주행 중에는 새 키프레임과 관측이 계속 들어온다. 키프레임이 추가될 때마다 처음부터 끝까지 batch 최적화를 새로 돌리면 궤적이 길어질수록 연산 시간이 감당할 수 없이 늘어난다. **iSAM2**([Kaess et al., 2012](https://doi.org/10.1177/0278364911430419))는 factor graph를 매번 통째로 다시 푸는 대신 **Bayes tree**라는 자료구조를 도입했다. 덕분에 새 관측의 영향을 받는 부분만 증분식으로 갱신할 수 있다.
 
 iSAM2를 떠받치는 네 가지 핵심 장치는 다음과 같다.
 
@@ -977,7 +979,7 @@ iSAM2를 떠받치는 네 가지 핵심 장치는 다음과 같다.
 
 GTSAM 라이브러리에 iSAM2가 기본 탑재되어 있으며, 대표적으로 [LIO-SAM](https://arxiv.org/abs/2007.00258)이 이를 백엔드 추정기로 사용한다. 반면 VINS-Mono는 전체 궤적의 Bayes tree 대신 고정 길이 슬라이딩 윈도우 안의 키프레임을 Ceres로 푸는 방식을 택한다.
 
-> **Continuous-Time Factor Graph**: 키프레임이 찍힌 이산 시각에만 상태 변수를 놓는 대신, 로봇의 궤적 자체를 시간에 따른 연속 함수로 모델링하는 factor graph도 연구되고 있다. 예를 들어 [Burnett et al. (2025)](https://arxiv.org/abs/2402.06174)는 Gaussian Process motion prior를 결합한 연속 시간 추정 프레임워크로 radar-inertial과 LiDAR-inertial odometry를 구현했다.
+> **Continuous-Time Factor Graph**: 키프레임이 찍힌 이산 시각에만 상태 변수를 놓지 않고, 로봇 궤적 자체를 시간에 따른 연속 함수로 모델링하는 factor graph도 연구되고 있다. 예를 들어 [Burnett et al. (2025)](https://arxiv.org/abs/2402.06174)는 Gaussian Process motion prior를 결합한 연속 시간 추정 프레임워크로 radar-inertial과 LiDAR-inertial odometry를 구현했다.
 
 ### 4.5.7 GTSAM / Ceres / g2o 비교
 
@@ -995,7 +997,7 @@ GTSAM 라이브러리에 iSAM2가 기본 탑재되어 있으며, 대표적으로
 | 대표 사용처 | LIO-SAM | Cartographer, VINS-Mono | ORB-SLAM3, 많은 SLAM 시스템의 포즈 그래프 |
 | 학습 곡선 | Factor 정의만 하면 됨 | Cost function 정의 | Vertex/Edge 정의 |
 
-세 라이브러리 가운데 GTSAM은 Python 바인딩을 공식 지원해 프로토타이핑에 편리하다. 아래는 간단한 2D pose graph 최적화 예제다. 이 코드에서는 한 변이 2m인 정사각형 경로를 돌며 odometry factor를 쌓은 뒤, 출발점 `x0`과 마지막 포즈 `x4`를 잇는 loop closure factor를 추가해 `iSAM2`로 오차를 보정한다.
+세 라이브러리 가운데 GTSAM은 Python 바인딩을 공식 지원해 프로토타이핑에 편리하다. 아래는 한 변이 2m인 정사각형 경로를 도는 간단한 2D pose graph 최적화 예제다. odometry factor를 차례로 쌓은 뒤 출발점 `x0`과 마지막 포즈 `x4`를 잇는 loop closure factor를 추가해 `iSAM2`로 오차를 보정한다.
 
 ```python
 # GTSAM으로 푸는 간단한 Pose Graph Optimization 예제
@@ -1058,7 +1060,7 @@ IMU를 카메라나 LiDAR와 함께 factor graph에 얹으려면 두 센서의 �
 
 ### 4.6.1 왜 Preintegration이 필요한가
 
-예컨대 IMU가 200~1000Hz로 각속도와 가속도를 측정하는 동안 카메라나 LiDAR 키프레임은 10~30Hz로 들어온다면, 두 키프레임 $i$와 $j$ 사이에는 대략 7개에서 100개에 달하는 IMU 측정이 끼어 있게 된다.
+예컨대 IMU가 200~1000Hz로 각속도와 가속도를 측정할 때 카메라나 LiDAR 키프레임은 10~30Hz로 들어온다. 결국 두 키프레임 $i$와 $j$ 사이에는 대략 7개에서 100개에 달하는 IMU 측정이 끼어 있다.
 
 **Naive 접근: 직접 적분**
 
@@ -1068,9 +1070,9 @@ $$\mathbf{R}_j = \mathbf{R}_i \prod_{k=i}^{j-1} \text{Exp}((\tilde{\boldsymbol{\
 $$\mathbf{v}_j = \mathbf{v}_i + \mathbf{g} \Delta t_{ij} + \sum_{k=i}^{j-1} \mathbf{R}_k (\tilde{\mathbf{a}}_k - \mathbf{b}_a) \Delta t$$
 $$\mathbf{p}_j = \mathbf{p}_i + \sum_{k=i}^{j-1}\left[\mathbf{v}_k \Delta t + \frac{1}{2}\left(\mathbf{R}_k(\tilde{\mathbf{a}}_k - \mathbf{b}_a) + \mathbf{g}\right)\Delta t^2\right]$$
 
-문제는 이 적분 결과가 시작 키프레임 $i$의 전역 상태 $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$와 바이어스 $(\mathbf{b}_g, \mathbf{b}_a)$에 직접 매여 있다는 점이다. 비선형 최적화에서는 반복 단계마다 키프레임 상태와 바이어스 추정치를 조금씩 고치는데, 그럴 때마다 중간 구간의 모든 적분과 exponential map을 수백 번씩 처음부터 다시 계산해야 한다면 실시간 처리가 어려워진다.
+문제는 이 적분 결과가 시작 키프레임 $i$의 전역 상태 $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$와 바이어스 $(\mathbf{b}_g, \mathbf{b}_a)$에 직접 매여 있다는 점이다. 비선형 최적화에서는 반복 단계마다 키프레임 상태와 바이어스 추정치를 조금씩 고친다. 그럴 때마다 중간 구간의 모든 적분과 exponential map을 수백 번씩 처음부터 다시 계산해야 한다면 실시간 처리가 어려워진다.
 
-**Preintegration의 해법**: 적분 식을 전역 좌표계 대신 키프레임 $i$의 body frame 기준 상대 변화량으로 다시 쓰면, 적분 결과 자체가 키프레임 $i$의 전역 포즈·속도와 완전히 독립이 된다. 그리고 최적화 중에 바이어스 추정치가 바뀌더라도, 미리 구해 둔 1차 자코비안으로 측정값만 보정해 재적분을 피해 간다.
+**Preintegration의 해법**: 적분 식을 전역 좌표계 대신 키프레임 $i$의 body frame 기준 상대 변화량으로 다시 쓴다. 그러면 적분 결과 자체가 키프레임 $i$의 전역 포즈·속도와 완전히 독립이 된다. 최적화 중에 바이어스 추정치가 바뀌더라도, 미리 구해 둔 1차 자코비안으로 측정값만 보정해 재적분을 피해 간다.
 
 ### 4.6.2 On-Manifold Preintegration 유도
 
@@ -1078,7 +1080,7 @@ $$\mathbf{p}_j = \mathbf{p}_i + \sum_{k=i}^{j-1}\left[\mathbf{v}_k \Delta t + \f
 
 #### Step 1: 상대 변화량 정의
 
-앞선 전역 프레임 적분식에서 키프레임 $i$의 상태 $\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i$와 중력 항을 모두 좌변으로 넘기고 양변에 $\mathbf{R}_i^\top$를 곱해 정리하면, 키프레임 $i$의 body frame에서 바라본 상대 회전·상대 속도·상대 위치 변화량 세 가지를 얻는다.
+앞선 전역 프레임 적분식에서 키프레임 $i$의 상태 $\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i$와 중력 항을 모두 좌변으로 넘긴 뒤 양변에 $\mathbf{R}_i^\top$를 곱해 정리한다. 그러면 키프레임 $i$의 body frame에서 바라본 상대 회전·상대 속도·상대 위치 변화량 세 가지를 얻는다.
 
 $$\Delta\mathbf{R}_{ij} \triangleq \mathbf{R}_i^\top \mathbf{R}_j = \prod_{k=i}^{j-1} \text{Exp}((\tilde{\boldsymbol{\omega}}_k - \mathbf{b}_g^i)\Delta t) \in SO(3)$$
 
@@ -1086,7 +1088,7 @@ $$\Delta\mathbf{v}_{ij} \triangleq \mathbf{R}_i^\top (\mathbf{v}_j - \mathbf{v}_
 
 $$\Delta\mathbf{p}_{ij} \triangleq \mathbf{R}_i^\top (\mathbf{p}_j - \mathbf{p}_i - \mathbf{v}_i \Delta t_{ij} - \frac{1}{2}\mathbf{g}\Delta t_{ij}^2) = \sum_{k=i}^{j-1}\left[\Delta\mathbf{v}_{ik}\Delta t + \frac{1}{2}\Delta\mathbf{R}_{ik}(\tilde{\mathbf{a}}_k - \mathbf{b}_a^i)\Delta t^2\right] \in \mathbb{R}^3$$
 
-여기서 결정적인 점을 눈여겨보자. **우변에는 오직 IMU 원시 측정값과 바이어스 추정치만 들어 있을 뿐**, 키프레임 $i$의 전역 포즈나 속도 $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$가 전혀 등장하지 않는다. 따라서 최적화 과정에서 포즈와 속도가 아무리 바뀌어도 우변의 적분값을 다시 계산할 필요가 없다.
+우변에는 오직 IMU 원시 측정값과 바이어스 추정치만 들어 있으며, 키프레임 $i$의 전역 포즈나 속도 $(\mathbf{R}_i, \mathbf{v}_i, \mathbf{p}_i)$가 전혀 등장하지 않는다. 따라서 최적화 과정에서 포즈와 속도가 아무리 바뀌어도 우변의 적분값을 다시 계산할 필요가 없다.
 
 #### Step 2: 재귀적 계산 (On-Manifold)
 
@@ -1143,7 +1145,7 @@ $$\mathbf{r}_{\Delta\mathbf{p}_{ij}} = \mathbf{R}_i^\top(\mathbf{p}_j - \mathbf{
 
 ### 4.6.3 코드로 보는 Preintegration
 
-아래 파이썬 코드는 방금 유도한 on-manifold preintegration의 전체 계산 흐름을 그대로 옮긴 구현이다. 먼저 `skew`, `exp_so3`, `log_so3`, `right_jacobian_so3`로 $SO(3)$ 리 군 연산을 준비하고, `IMUPreintegration` 클래스 안에서 Step 2~5의 상태 누적·바이어스 자코비안 갱신·공분산 전파·잔차 계산을 차례로 수행한다. 코드 하단의 `create_imu_factor_gtsam`은 동일한 과정을 GTSAM의 내장 API로 작성했을 때 어떤 인터페이스로 호출하는지 대조해 보여 준다.
+아래 파이썬 코드는 방금 유도한 on-manifold preintegration의 전체 계산 흐름을 그대로 옮긴 구현이다. 먼저 `skew`, `exp_so3`, `log_so3`, `right_jacobian_so3`로 $SO(3)$ 리 군 연산을 준비한다. 이어서 `IMUPreintegration` 클래스가 Step 2~5의 상태 누적, 바이어스 자코비안 갱신, 공분산 전파, 잔차 계산을 차례로 수행한다. 코드 하단의 `create_imu_factor_gtsam`은 동일한 과정을 GTSAM의 내장 API로 작성했을 때 어떤 인터페이스로 호출하는지 대조해 보여 준다.
 
 ```python
 import numpy as np
@@ -1399,7 +1401,7 @@ def create_imu_factor_gtsam():
     return imu_factor
 ```
 
-구현에서 주목할 부분은 `integrate` 메서드 안의 갱신 순서다. `delta_p`와 `delta_v`는 직전 스텝까지의 회전 `delta_R`을 써야 하므로 위치·속도를 먼저 갱신한 뒤에 `delta_R`을 업데이트해야 한다.
+`integrate` 메서드에서는 갱신 순서를 지켜야 한다. `delta_p`와 `delta_v`는 직전 스텝까지의 회전 `delta_R`을 써야 하므로 위치·속도를 먼저 갱신한 뒤에 `delta_R`을 업데이트한다.
 
 ---
 
@@ -1411,7 +1413,7 @@ IMU preintegration으로 키프레임 사이의 고주파 데이터를 하나로
 
 Factor graph 기반 SLAM이나 VIO에서는 새 키프레임이 들어올 때마다 상태 변수와 factor가 하나둘 보태진다. 지나온 키프레임을 전부 메모리에 붙들고 있으면 언젠가는 최적화 계산 시간이 실시간 주기를 넘어선다.
 
-그래서 실시간 VIO·LIO는 최근 $N$개의 키프레임만 활성 창에 남기고 가장 오래된 키프레임은 빼는 **슬라이딩 윈도우(sliding window)** 방식을 쓴다. 그런데 오래된 키프레임과 거기 매달린 관측 factor를 무작정 지워 버리면 과거에 쌓아 둔 기하 정보까지 함께 증발해 궤적이 쉽게 표류한다. **Marginalization**은 제거하려는 변수를 확률적으로 적분해 내보내면서, 그 변수들이 남는 변수들에게 걸어 주던 제약과 상관관계를 하나의 사전 분포(prior factor)로 압축해 전달하는 연산이다.
+그래서 실시간 VIO·LIO는 최근 $N$개의 키프레임만 활성 창에 남기고 가장 오래된 키프레임은 빼는 **슬라이딩 윈도우(sliding window)** 방식을 쓴다. 그런데 오래된 키프레임과 거기 매달린 관측 factor를 무작정 지워 버리면 과거에 쌓아 둔 기하 정보까지 함께 증발해 궤적이 쉽게 표류한다. **Marginalization**은 제거하려는 변수를 확률적으로 적분해 내보내면서도 그 제약은 버리지 않는 연산이다. 제거할 변수들이 남는 변수들에게 걸어 주던 제약과 상관관계를 하나의 사전 분포(prior factor)로 압축해 전달한다.
 
 ### 4.7.2 Schur Complement
 
@@ -1421,7 +1423,7 @@ $$\mathbf{H} \Delta\mathbf{x} = \mathbf{b}$$
 
 $$\begin{bmatrix} \mathbf{H}_{mm} & \mathbf{H}_{mr} \\ \mathbf{H}_{rm} & \mathbf{H}_{rr} \end{bmatrix} \begin{bmatrix} \Delta\mathbf{x}_m \\ \Delta\mathbf{x}_r \end{bmatrix} = \begin{bmatrix} \mathbf{b}_m \\ \mathbf{b}_r \end{bmatrix}$$
 
-각 블록이 가리키는 대상은 다음과 같다.
+식 안의 각 블록은 다음과 같다.
 - $\mathbf{x}_m$: 마지널라이즈해 제거할 변수
 - $\mathbf{x}_r$: 윈도우 안에 유지(retain)할 변수
 - $\mathbf{H}_{mm} \in \mathbb{R}^{n_m \times n_m}$: 제거할 변수들끼리의 정보 블록
@@ -1434,9 +1436,9 @@ $$\underbrace{(\mathbf{H}_{rr} - \mathbf{H}_{rm} \mathbf{H}_{mm}^{-1} \mathbf{H}
 
 이때 좌변의 $\mathbf{H}^* = \mathbf{H}_{rr} - \mathbf{H}_{rm} \mathbf{H}_{mm}^{-1} \mathbf{H}_{mr}$을 **Schur complement**라고 부른다. 이 $\mathbf{H}^*$와 $\mathbf{b}^*$가 곧 윈도우에 남은 변수 $\mathbf{x}_r$에 걸리는 새로운 prior factor의 정보 행렬과 gradient 항이 된다.
 
-**직관적 의미**: $\mathbf{x}_m$을 매개로 삼아서만 간접적으로 연결되어 있던 $\mathbf{x}_r$ 내부의 변수들이, $\mathbf{x}_m$이 사라지는 대신 서로 직접 연결된다(fill-in). 이 때문에 $\mathbf{H}^*$는 원래의 $\mathbf{H}_{rr}$보다 0이 아닌 항이 더 빽빽해질 수 있다.
+**직관적 의미**: $\mathbf{x}_m$을 매개로 삼아서만 간접적으로 연결되어 있던 $\mathbf{x}_r$ 내부의 변수들이, $\mathbf{x}_m$이 사라지면서 서로 직접 연결된다(fill-in). 이 때문에 $\mathbf{H}^*$는 원래의 $\mathbf{H}_{rr}$보다 0이 아닌 항이 더 빽빽해질 수 있다.
 
-아래 코드는 블록 행렬 분할과 Schur complement 계산을 직접 구현해, 연쇄적으로 연결된 3개의 2D 포즈 `[x0, x1, x2]` 가운데 가장 오래된 `x0`을 마지널라이즈할 때 정보 행렬의 희소 패턴이 어떻게 바뀌는지 확인하는 예제다.
+아래 코드는 블록 행렬 분할과 Schur complement 계산을 직접 구현한 예제다. 연쇄적으로 연결된 3개의 2D 포즈 `[x0, x1, x2]` 가운데 가장 오래된 `x0`을 마지널라이즈할 때 정보 행렬의 희소 패턴이 어떻게 바뀌는지 확인할 수 있다.
 
 ```python
 import numpy as np
@@ -1511,17 +1513,17 @@ print("→ x0은 x1에만 연결돼 있어 새 fill-in은 생기지 않는다")
 
 ### 4.7.3 First-Estimate Jacobian (FEJ)
 
-Schur complement로 만든 marginalization prior는 그 마지널라이즈 시점의 선형화 지점에서 계산된 값으로 굳어진다. 그런데 이후 최적화 반복에서 윈도우에 남은 변수의 추정치가 업데이트되면, **똑같은 변수인데도 marginalization prior 안에서는 예전 선형화 지점에서 평가되고, 새로 들어온 factor 안에서는 방금 바뀐 새 선형화 지점에서 평가되는 불일치**가 생긴다.
+Schur complement로 만든 marginalization prior는 그 마지널라이즈 시점의 선형화 지점에서 계산된 값으로 굳어진다. 그런데 이후 최적화 반복에서 윈도우에 남은 변수의 추정치가 업데이트되면 불일치가 생긴다. 똑같은 변수인데도 marginalization prior 안에서는 예전 선형화 지점에서 평가되고, 새로 들어온 factor 안에서는 방금 바뀐 새 선형화 지점에서 평가되기 때문이다.
 
-이처럼 한 변수를 두고 factor마다 서로 다른 지점에서 자코비안을 계산하면, §4.4.4에서 짚었던 관측 불가능한 gauge 방향으로 실제로는 존재하지 않는 가짜 정보가 유입되어 추정기가 과신하게 되고 일관성(consistency)을 잃는다.
+이처럼 한 변수를 두고 factor마다 서로 다른 지점에서 자코비안을 계산하면 일관성(consistency)이 무너진다. §4.4.4에서 짚었던 관측 불가능한 gauge 방향으로 실제로는 존재하지 않는 가짜 정보가 유입되어 추정기가 과신하게 되는 것이다.
 
-**FEJ(First-Estimate Jacobian)**는 이 충돌을 막기 위해, 한 번 prior에 얽힌 변수의 자코비안을 계산할 때는 언제나 그 변수가 **처음 추정되었을 때의 지점(first estimate)**을 고정해 쓰는 규칙이다.
+**FEJ(First-Estimate Jacobian)**는 이 충돌을 막기 위해 선형화 기준점을 못 박는 규칙이다. 한 번 prior에 얽힌 변수의 자코비안을 계산할 때는 언제나 그 변수가 **처음 추정되었을 때의 지점(first estimate)**을 고정해 쓴다.
 
 $$\mathbf{J}_{\text{FEJ}} = \left.\frac{\partial \mathbf{r}}{\partial \mathbf{x}}\right|_{\mathbf{x}^{(0)}}$$
 
 여기서 $\mathbf{x}^{(0)}$는 그 변수가 상태 추정기에 처음 들어와 추정된 시점의 값이다.
 
-FEJ를 적용하면 marginalization prior와 일반 관측 factor가 같은 선형화 기준점을 공유하므로 관측 불가능 방향에 허위 정보가 쌓이지 않는다. MSCKF 계열과 OpenVINS가 이 방식으로 필터의 일관성을 유지한다([Li & Mourikis, 2013](https://doi.org/10.1177/0278364913481251)). 다만 첫 추정치 $\mathbf{x}^{(0)}$ 자체가 참값에서 크게 벗어나 있었다면 고정된 자코비안도 부정확해진다는 한계가 있고, 변수마다 최초 추정치를 따로 보관하고 관리해야 하므로 구현 복잡도가 올라간다.
+FEJ를 적용하면 marginalization prior와 일반 관측 factor가 같은 선형화 기준점을 공유하므로 관측 불가능 방향에 허위 정보가 쌓이지 않는다. MSCKF 계열과 OpenVINS가 이 방식으로 필터의 일관성을 유지한다([Li & Mourikis, 2013](https://doi.org/10.1177/0278364913481251)). 다만 첫 추정치 $\mathbf{x}^{(0)}$ 자체가 참값에서 크게 벗어나 있었다면 고정된 자코비안도 부정확해지는 한계가 있다. 변수마다 최초 추정치를 따로 보관하고 관리해야 하므로 구현 복잡도 역시 올라간다.
 
 ### 4.7.4 Sliding Window 구현의 실전 이슈
 
@@ -1529,7 +1531,7 @@ FEJ를 적용하면 marginalization prior와 일반 관측 factor가 같은 선�
 
 #### 이슈 1: 뺄 키프레임 고르기
 
-무조건 가장 오래된 키프레임만 빼면 로봇이 정지해 있거나 천천히 움직일 때 윈도우 안의 프레임들이 한 지점에 몰려 시차(parallax)가 사라진다. VINS-Mono는 뒤에서 두 번째 프레임(second latest frame)이 충분한 시차를 갖춘 키프레임인지 판별한 뒤, 키프레임이면 가장 오래된 프레임을 마지널라이즈하고, 그렇지 않으면 뒤에서 두 번째 프레임 자체를 버린다(§6.3.1). 덕분에 윈도우 안에는 공간적으로 고르게 퍼진 키프레임이 유지된다.
+무조건 가장 오래된 키프레임만 빼면 로봇이 정지해 있거나 천천히 움직일 때 윈도우 안의 프레임들이 한 지점에 몰려 시차(parallax)가 사라진다. VINS-Mono는 뒤에서 두 번째 프레임(second latest frame)이 충분한 시차를 갖춘 키프레임인지 먼저 판별한다. 키프레임 조건을 채우면 가장 오래된 프레임을 마지널라이즈하고, 그렇지 않으면 뒤에서 두 번째 프레임 자체를 버린다(§6.3.1). 덕분에 윈도우 안에 공간적으로 고르게 퍼진 키프레임이 남는다.
 
 #### 이슈 2: Fill-in과 행렬 조밀화
 
@@ -1540,21 +1542,21 @@ FEJ를 적용하면 marginalization prior와 일반 관측 factor가 같은 선�
 
 #### 이슈 3: 바이어스와 마지널라이제이션
 
-IMU 바이어스는 키프레임 전체에 걸쳐 천천히 변하는 물리량이다. 오래된 키프레임을 뺄 때 그 시점의 바이어스까지 함께 마지널라이즈해 버리면 당시의 선형화 지점이 prior에 못 박혀, 이후 주행 중에 바이어스가 서서히 드리프트하더라도 prior가 이를 억제하는 부작용이 생길 수 있다. VINS-Mono 역시 가장 오래된 키프레임을 제거할 때 그 프레임의 속도·바이어스를 함께 마지널라이즈하지만, 윈도우에 남은 키프레임들의 바이어스 변수는 계속 최적화 대상으로 유지하며 prior와 연결해 둔다.
+IMU 바이어스는 키프레임 전체에 걸쳐 천천히 변하는 물리량이다. 오래된 키프레임을 뺄 때 그 시점의 바이어스까지 함께 마지널라이즈해 버리면 당시의 선형화 지점이 prior에 못 박힌다. 이후 주행 중에 바이어스가 서서히 드리프트하더라도 prior가 이를 억제하는 부작용이 생길 수 있다. 그래서 VINS-Mono는 가장 오래된 키프레임을 제거할 때 그 프레임의 속도·바이어스를 함께 마지널라이즈한다. 반면 윈도우에 남은 키프레임들의 바이어스 변수는 계속 최적화 대상으로 남겨 prior와 연결해 둔다.
 
 #### 이슈 4: 수치 안정성
 
 Schur complement를 구할 때 $\mathbf{H}_{mm}^{-1}$을 계산해야 하는데, 관측이 부족한 변수가 끼어 있어 $\mathbf{H}_{mm}$의 조건수(condition number)가 나쁘면 역행렬 계산에서 수치 오차가 크게 튄다. 이를 막기 위해 실제 구현에서는 다음과 같은 안전장치를 둔다.
 - $\mathbf{H}_{mm}$ 대각 성분에 작은 정규화 항을 더해 $(\mathbf{H}_{mm} + \epsilon \mathbf{I})^{-1}$로 푼다.
 - 역행렬을 직접 구하지 않고 $LDL^\top$ 분해 같은 수치적으로 안정한 선형 솔버를 쓴다.
-- 마지널라이즈 후 얻은 $\mathbf{H}^*$가 양의 준정부호(positive semi-definite, PSD) 성질을 유지하는지 확인하고, 부동소수점 오차로 음의 고윳값이 끼어들면 0으로 잘라 가장 가까운 PSD 행렬로 투영한다.
+- 마지널라이즈 후 얻은 $\mathbf{H}^*$가 양의 준정부호(positive semi-definite, PSD) 성질을 유지하는지 확인한다. 부동소수점 오차로 음의 고윳값이 끼어들면 0으로 잘라 가장 가까운 PSD 행렬로 투영한다.
 
 ---
 
 ## 참고 자료
 
-상태 추정의 핵심 도구 가운데 Bayesian filter(KF, EKF, ESKF, UKF, IEKF, Particle Filter)는 단일 시점의 확률 분포를 재귀적으로 갱신한다. 또한 factor graph는 여러 시점을 묶어 비선형 최소자승 문제로 풀고, on-manifold preintegration은 고주파 IMU 측정을 압축하며, Schur complement와 FEJ는 실시간 윈도우 크기를 묶어 둔다.
+상태 추정에서 KF, EKF, ESKF, UKF, IEKF, Particle Filter 같은 Bayesian filter는 단일 시점의 확률 분포를 재귀적으로 갱신한다. 반면 factor graph는 여러 시점을 묶어 비선형 최소자승 문제로 푼다. 이때 on-manifold preintegration이 고주파 IMU 측정을 압축하고, Schur complement와 FEJ가 실시간 슬라이딩 윈도우의 계산량을 제한한다.
 
-이 밖에도 최근 상태 추정 연구에서는 기하학적 대칭과 학습 기반 접근으로 필터의 한계를 넓히려는 시도가 이어지고 있다. Invariant EKF와 Equivariant Filter는 Lie 군의 대칭 구조를 활용해, 조건이 충족되는 시스템에서 오차 동역학이 현재 추정치에 덜 의존하도록 설계된다. 또한 [AI-Aided Kalman Filters (Shlezinger et al., 2025)](https://arxiv.org/abs/2410.12289)는 칼만 이득이나 불완전한 시스템 모델 일부를 신경망으로 학습해 보완하는 흐름을 정리했다. 다만 학습 기반 요소가 들어간 추정기는 학습 분포 밖의 환경에서도 일관성과 안전성을 지키는지 별도로 검증해야 한다.
+이 밖에도 최근 상태 추정 연구에서는 기하학적 대칭과 학습 기반 접근으로 필터의 한계를 넓히려는 시도가 활발하다. 먼저 Invariant EKF와 Equivariant Filter는 Lie 군의 대칭 구조를 활용한다. 조건이 충족되는 시스템에서 오차 동역학이 현재 추정치에 덜 의존하도록 설계하려는 시도다. 한편 [AI-Aided Kalman Filters (Shlezinger et al., 2025)](https://arxiv.org/abs/2410.12289)에서는 칼만 이득이나 불완전한 시스템 모델 일부를 신경망으로 학습해 보완하는 흐름을 정리했다. 다만 학습 기반 요소가 들어간 추정기는 학습 분포 밖의 환경에서도 일관성과 안전성을 지키는지 별도로 검증해야 한다.
 
-한편 지금까지 다룬 칼만 필터와 factor graph는 모두 "지금 들어온 관측이 지도나 이전 프레임의 어느 점·랜드마크에 해당하는지 이미 안다"는 전제 위에서 작동한다. 실제 센서 데이터에서 이 대응 관계를 찾아내는 특징 매칭과 데이터 연관이 다음 장의 주제다(→ 5장).
+칼만 필터와 factor graph는 모두 "지금 들어온 관측이 지도나 이전 프레임의 어느 점·랜드마크에 해당하는지 이미 안다"는 전제 위에서 작동한다. 실제 센서 데이터에서 이 대응 관계를 찾아내는 문제가 특징 매칭과 데이터 연관이다(→ 5장).
